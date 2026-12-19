@@ -1,6 +1,6 @@
 // Armazenamento local (IndexedDB). Nada sai do aparelho.
 const DB_NAME = 'trivect';
-const DB_VER = 1;
+const DB_VER = 2;
 let dbp = null;
 
 function open() {
@@ -12,6 +12,14 @@ function open() {
       if (!d.objectStoreNames.contains('activities')) d.createObjectStore('activities', { keyPath: 'id' });
       if (!d.objectStoreNames.contains('summaries')) d.createObjectStore('summaries', { keyPath: 'id' });
       if (!d.objectStoreNames.contains('kv')) d.createObjectStore('kv');
+      // Fase 2
+      if (!d.objectStoreNames.contains('markers')) {
+        const m = d.createObjectStore('markers', { keyPath: 'id' });
+        m.createIndex('actId', 'actId');
+      }
+      if (!d.objectStoreNames.contains('routes')) d.createObjectStore('routes', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('segments')) d.createObjectStore('segments', { keyPath: 'id' });
+      if (!d.objectStoreNames.contains('gear')) d.createObjectStore('gear', { keyPath: 'id' });
     };
     r.onsuccess = () => res(r.result);
     r.onerror = () => { dbp = null; rej(r.error); };
@@ -34,7 +42,8 @@ export function summaryOf(a) {
   const { id, type, name, start, end, source, stats } = a;
   const s = stats ? { ...stats } : {};
   delete s.cum; delete s.mov; delete s.splits;
-  return { id, type, name, start, end, source, stats: s, gaps: (a.gaps || []).length };
+  return { id, type, name, start, end, source, stats: s, gaps: (a.gaps || []).length,
+    gearId: a.gearId || null, track: a.track || null };
 }
 
 export function saveActivity(a) {
@@ -53,6 +62,14 @@ export const deleteActivity = (id) => run(['activities', 'summaries'], 'readwrit
   t.objectStore('activities').delete(id);
   t.objectStore('summaries').delete(id);
 });
+// Repositórios genéricos: markers (pontos e fotos), routes, segments, gear
+export const put = (store, obj) => run(store, 'readwrite', (t) => { t.objectStore(store).put(obj); });
+export const get = (store, id) => run(store, 'readonly', (t) => t.objectStore(store).get(id));
+export const all = (store) => run(store, 'readonly', (t) => t.objectStore(store).getAll());
+export const del = (store, id) => run(store, 'readwrite', (t) => { t.objectStore(store).delete(id); });
+export const markersOf = (actId) => run('markers', 'readonly', (t) => t.objectStore('markers').index('actId').getAll(actId));
+export const uid = (p = 'x') => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
+
 export const kvGet = (k) => run('kv', 'readonly', (t) => t.objectStore('kv').get(k));
 export const kvSet = (k, v) => run('kv', 'readwrite', (t) => { t.objectStore('kv').put(v, k); });
 export const kvDel = (k) => run('kv', 'readwrite', (t) => { t.objectStore('kv').delete(k); });

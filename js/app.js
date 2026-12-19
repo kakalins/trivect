@@ -1,21 +1,28 @@
-// Trivect — interface principal (Fase 1)
+// Trivect — interface principal (Fase 2)
 import * as db from './db.js';
 import { TYPES, typeById, splitLenFor } from './types.js';
 import * as G from './geo.js';
 import { Recorder } from './recorder.js';
 import * as voice from './voice.js';
+import * as P from './photos.js';
+import * as RT from './routes.js';
+import * as A from './analysis.js';
 
-const VERSION = '0.1.0';
+const VERSION = '0.2.0';
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 // ---------- Ajustes ----------
-const DEF = { autoPause: true, voice: true, maxAcc: 30, lastType: 'caminhada', baseLayer: 'topo' };
+const DEF = { autoPause: true, voice: true, maxAcc: 30, lastType: 'caminhada', baseLayer: 'topo', followRouteId: null,
+  goals: { weekFoot: 0, monthFoot: 0, weekWater: 0, monthWater: 0 },
+  mapFilter: { foot: true, water: true, markers: true, routes: true } };
 let S = loadSettings();
 function loadSettings() {
-  try { return { ...DEF, ...JSON.parse(localStorage.getItem('trivect.settings') || '{}') }; }
-  catch (e) { return { ...DEF }; }
+  try {
+    const s = JSON.parse(localStorage.getItem('trivect.settings') || '{}');
+    return { ...DEF, ...s, goals: { ...DEF.goals, ...(s.goals || {}) }, mapFilter: { ...DEF.mapFilter, ...(s.mapFilter || {}) } };
+  } catch (e) { return { ...DEF }; }
 }
 function saveSettings() { try { localStorage.setItem('trivect.settings', JSON.stringify(S)); } catch (e) { /* ignora */ } }
 
@@ -34,6 +41,7 @@ function speedText(type, mps) {
 }
 const speedUnitValue = (type, mps) => (typeById(type).speed === 'kn' ? mps * 1.943844 : mps * 3.6);
 const speedUnitLabel = (type) => (typeById(type).speed === 'kn' ? 'nós' : 'km/h');
+const kmOrMn = (cat, m) => (cat === 'water' ? `${G.num(m / 1852, 1)} mn` : `${G.num(m / 1000, 1)} km`);
 
 function defaultName(type, start) {
   const hr = new Date(start).getHours();
@@ -47,27 +55,35 @@ function summarize(act) {
     st.moving = act.activeMs / 1000;
     st.avgSpd = st.moving > 0 ? st.dist / st.moving : 0;
   }
+  const t = typeById(act.type);
+  st.best = st.hasTime && t.cat === 'foot' ? A.bestEfforts(st.cum, st.mov) : {};
+  st.bestSpd10 = st.hasTime ? A.bestSpeed10s(act.points) : 0;
   delete st.cum; delete st.mov;
   act.stats = st;
+  act.track = A.simplify(act.points, 8);
   return act;
 }
 
 // ---------- Mapas ----------
 const LAYER_NAMES = { ruas: 'Ruas', topo: 'Topográfico', sat: 'Satélite' };
+const TILE_URL = {
+  ruas: (z, x, y) => `https://tile.openstreetmap.org/${z}/${x}/${y}.png`,
+  topo: (z, x, y) => `https://${'abc'[(x + y) % 3]}.tile.opentopomap.org/${z}/${x}/${y}.png`,
+  sat: (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`,
+};
 function baseLayers() {
   const o = { crossOrigin: true };
   return {
-    Ruas: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png',
-      { ...o, maxZoom: 19, attribution: '© OpenStreetMap' }),
+    Ruas: L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { ...o, maxZoom: 19, attribution: '© OpenStreetMap' }),
     'Topográfico': L.tileLayer('https://{s}.tile.opentopomap.org/{z}/{x}/{y}.png',
       { ...o, maxNativeZoom: 17, maxZoom: 19, subdomains: 'abc', attribution: '© OpenStreetMap, SRTM · © OpenTopoMap (CC-BY-SA)' }),
     'Satélite': L.tileLayer('https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       { ...o, maxNativeZoom: 18, maxZoom: 19, attribution: 'Imagens © Esri, Maxar, Earthstar Geographics' }),
   };
 }
-function makeMap(el) {
+function makeMap(el, opts = {}) {
   const layers = baseLayers();
-  const m = L.map(el, { zoomControl: false });
+  const m = L.map(el, { zoomControl: false, ...opts });
   (layers[LAYER_NAMES[S.baseLayer]] || layers['Topográfico']).addTo(m);
   L.control.layers(layers, null, { position: 'topright' }).addTo(m);
   L.control.zoom({ position: 'bottomright' }).addTo(m);
@@ -84,6 +100,28 @@ function segmentsOf(points) {
   return segs;
 }
 
+// Miniaturas guardadas como Blob → URL (cache)
+const thumbUrls = new Map();
+function thumbUrl(m) {
+  if (!m.thumb) return null;
+  if (!thumbUrls.has(m.id)) thumbUrls.set(m.id, URL.createObjectURL(m.thumb));
+  return thumbUrls.get(m.id);
+}
+function markerIcon(m) {
+  const k = P.KINDS[m.kind] || P.KINDS.outro;
+  const t = thumbUrl(m);
+  const html = t ? `<div class="mk ${m.is360 ? 'mk360' : ''}"><img src="${t}" alt=""></div>` : `<div class="mk mk-emoji">${k.icon}</div>`;
+  return L.divIcon({ html, className: 'mk-wrap', iconSize: [40, 40], iconAnchor: [20, 20] });
+}
+function addMarkersTo(map, markers, onChange) {
+  const layer = L.layerGroup().addTo(map);
+  for (const m of markers) {
+    if (m.lat == null) continue;
+    L.marker([m.lat, m.lon], { icon: markerIcon(m) }).addTo(layer).on('click', () => openMarker(m, onChange));
+  }
+  return layer;
+}
+
 // ---------- UI genérica ----------
 function ask(msg, buttons, extra = '') {
   return new Promise((res) => {
@@ -92,10 +130,24 @@ function ask(msg, buttons, extra = '') {
       buttons.map((b, i) => `<button data-i="${i}" class="${b.cls || ''}">${h(b.label)}</button>`).join('')}</div></div>`;
     m.hidden = false;
     $$('button[data-i]', m).forEach((btn) => (btn.onclick = () => {
+      const b = buttons[+btn.dataset.i];
+      const val = typeof b.value === 'function' ? b.value(m) : b.value;
       m.hidden = true; m.innerHTML = '';
-      res(buttons[+btn.dataset.i].value);
+      res(val);
     }));
   });
+}
+async function prompt(msg, def = '') {
+  const v = await ask(msg, [
+    { label: 'OK', cls: 'primary', value: (m) => $('#askIn', m).value },
+    { label: 'Cancelar', value: null }], `<input id="askIn" class="text-in" value="${h(def)}">`);
+  return v == null ? null : v.trim();
+}
+// Tela cheia por cima de tudo (mapas de seleção, fotos, planejador)
+function openFull(html) {
+  const f = $('#full');
+  f.innerHTML = html; f.hidden = false;
+  return { el: f, close: () => { f.hidden = true; f.innerHTML = ''; } };
 }
 let toastTimer = null;
 function toast(msg, onClick, ms = 3500) {
@@ -105,8 +157,8 @@ function toast(msg, onClick, ms = 3500) {
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => (t.hidden = true), ms);
 }
-async function shareFile(text, filename, mime) {
-  const blob = new Blob([text], { type: mime });
+async function shareFile(data, filename, mime) {
+  const blob = data instanceof Blob ? data : new Blob([data], { type: mime });
   try {
     const file = new File([blob], filename, { type: mime });
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
@@ -119,29 +171,154 @@ async function shareFile(text, filename, mime) {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(a.href), 5000);
 }
+const safeName = (s) => (s || 'trivect').replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'trivect';
 
-// ---------- Navegação ----------
+// ---------- Navegação entre abas ----------
 let currentTab = 'record';
-function show(tab, title) {
+let backTo = 'list';
+const TITLES = { record: 'Trivect', list: 'Atividades', progress: 'Progresso', map: 'Mapa', settings: 'Ajustes' };
+function show(tab, title, back) {
   $$('.view').forEach((v) => (v.hidden = true));
   $('#view-' + tab).hidden = false;
-  $$('#tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab || (tab === 'detail' && b.dataset.tab === 'list')));
-  $('#btnBack').hidden = tab !== 'detail';
-  $('#title').textContent = title || { record: 'Trivect', list: 'Atividades', settings: 'Ajustes' }[tab] || 'Trivect';
+  const parent = tab === 'detail' ? (back || 'list') : tab === 'route' ? 'map' : tab;
+  if (tab === 'detail' || tab === 'route') backTo = parent;
+  $$('#tabbar button').forEach((b) => b.classList.toggle('active', b.dataset.tab === parent));
+  $('#btnBack').hidden = !(tab === 'detail' || tab === 'route');
+  $('#title').textContent = title || TITLES[tab] || 'Trivect';
   currentTab = tab;
   if (tab === 'list') renderList();
   if (tab === 'settings') renderSettings();
-  if (tab === 'record') setTimeout(() => liveMap && liveMap.invalidateSize(), 60);
+  if (tab === 'progress') renderProgress();
+  if (tab === 'map') renderMapTab();
+  if (tab === 'record') { renderIdleIfNeeded(); setTimeout(() => liveMap && liveMap.invalidateSize(), 60); }
   window.scrollTo(0, 0);
 }
 $$('#tabbar button').forEach((b) => (b.onclick = () => show(b.dataset.tab)));
-$('#btnBack').onclick = () => show('list');
+$('#btnBack').onclick = () => show(backTo);
+
+// ======================================================================
+// SELETOR DE PONTO NO MAPA
+// ======================================================================
+function pickOnMap(title, center, thumb) {
+  return new Promise((res) => {
+    const f = openFull(`
+      <div class="full-head"><b>${title}</b><small>Arraste o mapa até a mira ficar no lugar certo.</small></div>
+      ${thumb ? `<img class="pick-thumb" src="${thumb}" alt="">` : ''}
+      <div id="pickMap" class="full-map"></div><div class="crosshair">＋</div>
+      <div class="full-foot"><button id="pkCancel" class="ghost">Pular</button><button id="pkOk" class="primary">Usar este ponto</button></div>`);
+    const m = makeMap($('#pickMap'));
+    m.setView(center ? [center.lat, center.lon] : [-15.8, -47.9], center ? 16 : 4);
+    if (!center && rec.lastFix) m.setView([rec.lastFix.lat, rec.lastFix.lon], 15);
+    m.on('click', (e) => m.panTo(e.latlng));
+    setTimeout(() => m.invalidateSize(), 50);
+    $('#pkCancel').onclick = () => { m.remove(); f.close(); res(null); };
+    $('#pkOk').onclick = () => { const c = m.getCenter(); m.remove(); f.close(); res({ lat: c.lat, lon: c.lng }); };
+  });
+}
+
+// ======================================================================
+// FOTOS E PONTOS
+// ======================================================================
+// Adiciona fotos. Ordem para achar o local: GPS da foto → horário na trilha → marcar no mapa
+async function addPhotos(files, act) {
+  let n = 0, how = { exif: 0, time: 0, manual: 0 };
+  for (const file of files) {
+    let prep;
+    try { prep = await P.prepare(file); }
+    catch (e) { toast(`Não consegui abrir ${file.name}.`, null, 4000); continue; }
+    let pos = null, placed = null;
+    if (prep.lat != null) { pos = { lat: prep.lat, lon: prep.lon }; placed = 'exif'; }
+    else if (act) { const p = P.placeByTime(act.points, prep.t); if (p) { pos = p; placed = 'time'; } }
+    if (!pos) {
+      const tmp = URL.createObjectURL(prep.thumb);
+      const c = act ? act.points[Math.floor(act.points.length / 2)] : (rec.lastFix || null);
+      pos = await pickOnMap(`Onde foi tirada esta foto?`, c, tmp);
+      URL.revokeObjectURL(tmp);
+      if (!pos) { toast('Foto sem local: não foi adicionada.'); continue; }
+      placed = 'manual';
+    }
+    const m = { id: db.uid('m'), actId: act ? act.id : null, kind: prep.is360 ? 'foto360' : 'foto', lat: pos.lat, lon: pos.lon,
+      placed, t: prep.t || prep.tFile || Date.now(), note: '', blob: prep.blob, thumb: prep.thumb, w: prep.w, h: prep.h, is360: prep.is360 };
+    await db.put('markers', m);
+    n++; how[placed]++;
+  }
+  if (n) {
+    const parts = [];
+    if (how.exif) parts.push(`${how.exif} pelo GPS da foto`);
+    if (how.time) parts.push(`${how.time} pelo horário na trilha`);
+    if (how.manual) parts.push(`${how.manual} marcada(s) no mapa`);
+    toast(`${n} foto(s) adicionada(s): ${parts.join(', ')}.`, null, 5000);
+  }
+  return n;
+}
+
+const PLACED = { exif: 'GPS da foto', time: 'horário na trilha', manual: 'marcado no mapa', gps: 'GPS do Trivect' };
+
+async function openMarker(m, onChange) {
+  const k = P.KINDS[m.kind] || P.KINDS.outro;
+  let fullUrl = m.blob ? URL.createObjectURL(m.blob) : null;
+  let pano = null;
+  const f = openFull(`
+    <div class="full-head"><b>${k.icon} ${h(k.label)}</b><small>${G.fmtDate(m.t)} · ${G.fmtTime(m.t)} · local: ${h(PLACED[m.placed] || '—')}</small></div>
+    <div class="viewer">${m.is360 ? '<div id="pano" class="pano"></div>' : fullUrl ? `<img src="${fullUrl}" alt="">` : `<div class="big-emoji">${k.icon}</div>`}</div>
+    <textarea id="mkNote" class="text-in" placeholder="Anotação">${h(m.note)}</textarea>
+    <div class="full-foot wrap">
+      ${m.is360 ? '<button id="mkGyro" class="ghost">🧭 Giroscópio</button>' : ''}
+      <button id="mkMove" class="ghost">📍 Mover</button>
+      ${m.blob ? '<button id="mkShare" class="ghost">⬆ Compartilhar</button>' : ''}
+      <button id="mkDel" class="danger">Excluir</button>
+      <button id="mkClose" class="primary">Fechar</button>
+    </div>`);
+  if (m.is360 && fullUrl) pano = P.openPano($('#pano'), fullUrl);
+  const close = async (changed) => {
+    const note = $('#mkNote') ? $('#mkNote').value : m.note;
+    if (note !== m.note) { m.note = note; await db.put('markers', m); changed = true; }
+    if (pano) pano.destroy();
+    f.close();
+    if (fullUrl) URL.revokeObjectURL(fullUrl);
+    if (changed && onChange) onChange();
+  };
+  if ($('#mkGyro')) $('#mkGyro').onclick = async () => { if (!(await pano.gyro())) toast('Giroscópio não permitido neste aparelho.'); };
+  $('#mkClose').onclick = () => close(false);
+  if ($('#mkShare')) $('#mkShare').onclick = () => shareFile(m.blob, `trivect-${m.id}.jpg`, 'image/jpeg');
+  $('#mkMove').onclick = async () => {
+    await close(false);
+    const pos = await pickOnMap('Novo local do ponto', m);
+    if (pos) { m.lat = pos.lat; m.lon = pos.lon; m.placed = 'manual'; await db.put('markers', m); onChange && onChange(); }
+  };
+  $('#mkDel').onclick = async () => {
+    const ok = await ask('Excluir este ponto/foto?', [{ label: 'Excluir', value: true, cls: 'danger' }, { label: 'Cancelar', value: false }]);
+    if (ok) { await db.del('markers', m.id); thumbUrls.delete(m.id); await close(true); }
+  };
+}
+
+// Folha para criar um ponto (durante a gravação ou num local do mapa)
+function markerSheet() {
+  return new Promise((res) => {
+    const kinds = Object.entries(P.KINDS).filter(([id]) => id !== 'foto' && id !== 'foto360');
+    const m = $('#modal');
+    m.innerHTML = `<div class="sheet"><div class="sheet-msg"><b>Marcar ponto aqui</b></div>
+      <div class="kind-grid">${kinds.map(([id, k], i) => `<button data-k="${id}" class="${i === 0 ? 'sel' : ''}">${k.icon}<small>${h(k.label)}</small></button>`).join('')}</div>
+      <textarea id="mkNoteNew" class="text-in" placeholder="Anotação (opcional)"></textarea>
+      <label class="btn ghost wide">📷 Tirar ou escolher foto<input id="mkFile" type="file" accept="image/*" multiple hidden></label>
+      <p class="hint" id="mkFiles"></p>
+      <div class="sheet-btns"><button id="mkSave" class="primary">Salvar ponto</button><button id="mkCancel">Cancelar</button></div></div>`;
+    m.hidden = false;
+    let kind = kinds[0][0];
+    $$('.kind-grid button', m).forEach((b) => (b.onclick = () => { kind = b.dataset.k; $$('.kind-grid button', m).forEach((x) => x.classList.toggle('sel', x === b)); }));
+    $('#mkFile').onchange = (e) => { $('#mkFiles').textContent = `${e.target.files.length} foto(s) selecionada(s)`; };
+    const done = (v) => { m.hidden = true; const files = v ? [...$('#mkFile').files] : null; const note = v ? $('#mkNoteNew').value : ''; m.innerHTML = ''; res(v ? { kind, note, files } : null); };
+    $('#mkSave').onclick = () => done(true);
+    $('#mkCancel').onclick = () => done(false);
+  });
+}
 
 // ======================================================================
 // GRAVAR
 // ======================================================================
 let selType = typeById(S.lastType).id;
-let liveMap = null, liveLine = null, liveDot = null, follow = true, lastSegDrawn = null;
+let liveMap = null, liveLine = null, liveDot = null, routeLine = null, follow = true, lastSegDrawn = null;
+let nav = null, navInfo = null, navIsTrackback = false, navDoneSaid = false;
 
 function recMode() {
   const st = rec.state;
@@ -150,23 +327,30 @@ function recMode() {
   $('#rec-live').hidden = !(st === 'recording' || st === 'paused');
   $('#tabbar').classList.toggle('recording', st === 'recording' || st === 'paused');
 }
+function renderIdleIfNeeded() { if (rec.state === 'idle') renderIdle(); }
 
-function renderIdle() {
+async function renderIdle() {
   const btn = (t) => `<button class="type ${t.id === selType ? 'sel' : ''}" data-type="${t.id}">
       <span class="ti">${t.icon}</span><span>${h(t.label)}</span></button>`;
   const t = typeById(selType);
+  let routes = [];
+  try { routes = (await db.all('routes')).sort((a, b) => b.createdAt - a.createdAt); } catch (e) { /* ignora */ }
+  if (S.followRouteId && !routes.find((r) => r.id === S.followRouteId)) { S.followRouteId = null; saveSettings(); }
   $('#rec-idle').innerHTML = `
     <h3>Em terra</h3>
     <div class="type-grid">${TYPES.filter((x) => x.cat === 'foot').map(btn).join('')}</div>
     <h3>Na água</h3>
     <div class="type-grid">${TYPES.filter((x) => x.cat === 'water').map(btn).join('')}</div>
+    <label class="row route-row"><span>🧭 Seguir rota<small>Avisa por voz se você sair dela</small></span>
+      <select id="idleRoute"><option value="">Nenhuma</option>${routes.map((r) => `<option value="${r.id}" ${r.id === S.followRouteId ? 'selected' : ''}>${h(r.name)}</option>`).join('')}</select></label>
     <button id="btnStart" class="primary big">Iniciar ${h(t.label.toLowerCase())}</button>
     ${t.cat === 'water' ? '<p class="hint">🌊 Leve o iPhone numa capa estanque presa ao corpo ou ao barco. A rota vem do GPS do iPhone, não da Mi Band.</p>' : ''}
-    <p class="hint">Durante a gravação, deixe o Trivect aberto. Com a tela bloqueada, o iPhone pausa o GPS do app. Use o <b>Modo bolso</b>: tela preta, acesa e travada contra toques.</p>
+    <p class="hint">Durante a gravação, deixe o Trivect aberto. Com a tela bloqueada, o iPhone pausa o GPS do app. Use o <b>Modo bolso</b>.</p>
     ${isStandalone() ? '' : '<p class="hint warn">Instale o Trivect na Tela de Início (Compartilhar → Adicionar à Tela de Início). Usando só no Safari, o iPhone pode apagar os dados salvos.</p>'}`;
   $$('.type', $('#rec-idle')).forEach((b) => (b.onclick = () => {
     selType = b.dataset.type; S.lastType = selType; saveSettings(); renderIdle();
   }));
+  $('#idleRoute').onchange = (e) => { S.followRouteId = e.target.value || null; saveSettings(); };
   $('#btnStart').onclick = startAcquire;
 }
 
@@ -187,11 +371,27 @@ function startAcquire() {
   recMode();
 }
 
-function beginRecording() {
+async function beginRecording() {
   if (rec.state !== 'acquiring') return;
   rec.begin();
   if (S.voice) voice.say(`${typeById(rec.type).label} iniciada`);
+  await setupNav();
   setupLive();
+}
+
+async function setupNav() {
+  nav = null; navInfo = null; navIsTrackback = false; navDoneSaid = false;
+  if (!S.followRouteId) return;
+  const r = await db.get('routes', S.followRouteId);
+  if (r) nav = new RT.Navigator(r, { offM: typeById(rec.type).cat === 'water' ? 100 : 40 });
+}
+
+function drawRouteOnLive() {
+  if (!liveMap) return;
+  if (routeLine) { routeLine.remove(); routeLine = null; }
+  if (!nav) return;
+  routeLine = L.polyline(nav.route.points.map(ll), { color: navIsTrackback ? '#a66bff' : '#1e90ff', weight: 5, opacity: 0.7, dashArray: '8 8' }).addTo(liveMap);
+  routeLine.bringToBack();
 }
 
 function setupLive() {
@@ -209,14 +409,19 @@ function setupLive() {
       <div><b id="lvAlt">--</b><small>altitude (m)</small></div>
       <div><b id="lvAcc">--</b><small>precisão (m)</small></div>
     </div>
+    <div id="navBar" class="navbar" hidden></div>
     <div class="map-wrap"><div id="liveMap" class="map"></div>
       <button id="btnFollow" class="map-btn" hidden>◎ Centralizar</button></div>
     <div class="controls" id="lvControls"></div>
+    <div class="controls sub">
+      <button id="btnMark" class="ghost">📍 Marcar ponto</button>
+      <button id="btnBackHome" class="ghost">↩ Voltar ao início</button>
+    </div>
     <p class="hint center">${t.icon} ${h(t.label)}</p>`;
   if (liveMap) { liveMap.remove(); liveMap = null; }
   liveMap = makeMap($('#liveMap'));
   liveLine = L.polyline([], { color: '#ff6b35', weight: 5 }).addTo(liveMap);
-  liveDot = null; follow = true; lastSegDrawn = null;
+  liveDot = null; routeLine = null; follow = true; lastSegDrawn = null;
   const segs = segmentsOf(rec.points);
   if (segs.length) { liveLine.setLatLngs(segs); lastSegDrawn = rec.points.at(-1).s; }
   const lf = rec.lastFix || rec.points.at(-1);
@@ -226,10 +431,52 @@ function setupLive() {
     follow = true; $('#btnFollow').hidden = true;
     const f = rec.lastFix; if (f) liveMap.setView([f.lat, f.lon], Math.max(liveMap.getZoom(), 15));
   };
+  $('#btnMark').onclick = addLiveMarker;
+  $('#btnBackHome').onclick = startTrackback;
+  drawRouteOnLive();
   renderControls();
   updateLive();
   recMode();
-  setTimeout(() => liveMap.invalidateSize(), 60);
+  setTimeout(() => liveMap && liveMap.invalidateSize(), 60);
+}
+
+async function addLiveMarker() {
+  const f = rec.lastFix;
+  if (!f) { toast('Aguardando o GPS…'); return; }
+  const pos = { lat: f.lat, lon: f.lon }, t0 = Date.now();
+  const r = await markerSheet();
+  if (!r) return;
+  const actId = 'a' + rec.start; // mesmo id que a atividade terá ao salvar
+  const files = r.files || [];
+  for (const file of files) {
+    try {
+      const prep = await P.prepare(file);
+      const m = { id: db.uid('m'), actId, kind: prep.is360 ? 'foto360' : 'foto', lat: prep.lat ?? pos.lat, lon: prep.lon ?? pos.lon,
+        placed: prep.lat != null ? 'exif' : 'gps', t: t0, note: r.note, blob: prep.blob, thumb: prep.thumb, w: prep.w, h: prep.h, is360: prep.is360 };
+      await db.put('markers', m);
+      if (liveMap) L.marker([m.lat, m.lon], { icon: markerIcon(m) }).addTo(liveMap);
+    } catch (e) { toast('Não consegui abrir a foto.'); }
+  }
+  if (!files.length) {
+    const m = { id: db.uid('m'), actId, kind: r.kind, lat: pos.lat, lon: pos.lon, placed: 'gps', t: t0, note: r.note };
+    await db.put('markers', m);
+    if (liveMap) L.marker([m.lat, m.lon], { icon: markerIcon(m) }).addTo(liveMap);
+  }
+  toast('Ponto salvo.');
+}
+
+function startTrackback() {
+  if (rec.points.length < 2) { toast('Ainda não há trilha para voltar.'); return; }
+  const route = RT.makeRoute('Volta ao início', rec.points.slice().reverse(), 'trackback');
+  nav = new RT.Navigator(route, { offM: typeById(rec.type).cat === 'water' ? 100 : 40 });
+  navIsTrackback = true; navDoneSaid = false;
+  drawRouteOnLive();
+  if (S.voice) voice.say(`Voltando ao início. Faltam ${distSpoken(route.dist)}.`);
+  toast('Mostrando o caminho de volta pelo mesmo trajeto (linha roxa).');
+}
+function distSpoken(m) {
+  if (typeById(rec.type).dist === 'mn') return `${G.num(m / 1852, 1)} milhas náuticas`;
+  return m < 1000 ? `${Math.round(m / 10) * 10} metros` : `${G.num(m / 1000, 1)} quilômetros`;
 }
 
 function renderControls() {
@@ -275,6 +522,16 @@ function updateLive() {
   $('#lvAlt').textContent = f && f.alt != null ? Math.round(f.alt) : '--';
   $('#lvAcc').textContent = f ? Math.round(f.acc) : '--';
   $('#liveStatus').innerHTML = statusText();
+  const nb = $('#navBar');
+  if (nav && navInfo) {
+    nb.hidden = false;
+    nb.className = 'navbar' + (navInfo.off ? ' off' : '');
+    const [rd, ru] = distText(type, navInfo.remaining);
+    nb.innerHTML = navInfo.off
+      ? `⚠ Fora da rota: ${Math.round(navInfo.offDist)} m · faltam ${rd} ${ru}`
+      : `${navIsTrackback ? '↩ Volta ao início' : '🧭 ' + h(nav.route.name)} · faltam <b>${rd} ${ru}</b>`;
+  } else if (nav) { nb.hidden = false; nb.className = 'navbar'; nb.textContent = `🧭 ${nav.route.name}: aguardando posição…`; }
+  else nb.hidden = true;
   updatePocket();
 }
 
@@ -287,19 +544,32 @@ async function finishRecording() {
   if (r === 'save') {
     const act = rec.finish();
     if (act.points.length < 2) { toast('Atividade curta demais. Nada foi salvo.'); afterRecording(); return; }
-    act.name = defaultName(act.type, act.start);
-    summarize(act);
-    await db.saveActivity(act);
+    await saveNewActivity(act);
     afterRecording();
     openDetail(act.id);
   } else if (r === 'discard') {
     const ok = await ask('Descartar esta gravação? Não dá para desfazer.', [
       { label: 'Descartar', value: true, cls: 'danger' }, { label: 'Cancelar', value: false }]);
-    if (ok) { rec.discard(); afterRecording(); }
+    if (ok) {
+      const actId = 'a' + rec.start;
+      rec.discard();
+      try { for (const m of await db.markersOf(actId)) await db.del('markers', m.id); } catch (e) { /* ignora */ }
+      afterRecording();
+    }
   }
+}
+async function saveNewActivity(act) {
+  act.name = act.name || defaultName(act.type, act.start);
+  try {
+    const gear = (await db.all('gear')).find((g) => !g.retired && (g.defaultFor || []).includes(act.type));
+    if (gear) act.gearId = gear.id;
+  } catch (e) { /* ignora */ }
+  summarize(act);
+  await db.saveActivity(act);
 }
 function afterRecording() {
   if (liveMap) { liveMap.remove(); liveMap = null; }
+  nav = null; navInfo = null;
   $('#rec-live').innerHTML = '';
   renderIdle(); recMode();
 }
@@ -317,6 +587,12 @@ rec.addEventListener('fix', (e) => {
     if (!liveDot) liveDot = L.circleMarker([f.lat, f.lon], { radius: 8, color: '#fff', weight: 3, fillColor: '#1e90ff', fillOpacity: 1 }).addTo(liveMap);
     else liveDot.setLatLng([f.lat, f.lon]);
     if (follow) liveMap.panTo([f.lat, f.lon], { animate: false });
+  }
+  if (nav && rec.state === 'recording' && f.acc <= rec.cfg.maxAcc * 1.5) {
+    navInfo = nav.update(f);
+    if (navInfo.changed === 'off') { voice.beep(2); if (S.voice) voice.say('Atenção: você saiu da rota.'); toast('Você saiu da rota.'); }
+    else if (navInfo.changed === 'back' && S.voice) voice.say('De volta à rota.');
+    if (navInfo.done && !navDoneSaid) { navDoneSaid = true; if (S.voice) voice.say(navIsTrackback ? 'Você voltou ao ponto de início.' : 'Você chegou ao fim da rota.'); }
   }
 });
 rec.addEventListener('point', (e) => {
@@ -340,13 +616,15 @@ rec.addEventListener('split', (e) => {
   if (!S.voice) return;
   const { n, dur, total } = e.detail;
   const t = typeById(rec.type);
+  let extra = '';
+  if (nav && navInfo && !navInfo.off) extra = ` Faltam ${distSpoken(navInfo.remaining)}.`;
   if (t.dist === 'mn') {
     const [avg] = speedText(rec.type, rec.dist / Math.max(1, total));
-    voice.say(`${n} ${n === 1 ? 'milha náutica' : 'milhas náuticas'}. Tempo ${voice.durWords(total)}. Velocidade média ${avg} nós.`);
+    voice.say(`${n} ${n === 1 ? 'milha náutica' : 'milhas náuticas'}. Tempo ${voice.durWords(total)}. Velocidade média ${avg} nós.${extra}`);
   } else if (t.speed === 'pace') {
-    voice.say(`${n} ${n === 1 ? 'quilômetro' : 'quilômetros'}. Tempo ${voice.durWords(total)}. Último quilômetro em ${voice.durWords(dur)}.`);
+    voice.say(`${n} ${n === 1 ? 'quilômetro' : 'quilômetros'}. Tempo ${voice.durWords(total)}. Último quilômetro em ${voice.durWords(dur)}.${extra}`);
   } else {
-    voice.say(`${n} ${n === 1 ? 'quilômetro' : 'quilômetros'}. Tempo ${voice.durWords(total)}. Velocidade média ${speedText(rec.type, rec.dist / Math.max(1, total))[0]} quilômetros por hora.`);
+    voice.say(`${n} ${n === 1 ? 'quilômetro' : 'quilômetros'}. Tempo ${voice.durWords(total)}. Velocidade média ${speedText(rec.type, rec.dist / Math.max(1, total))[0]} quilômetros por hora.${extra}`);
   }
 });
 rec.addEventListener('autopause', (e) => { if (S.voice) voice.say(e.detail ? 'Pausa automática' : 'Retomando'); });
@@ -367,17 +645,15 @@ rec.addEventListener('error', (e) => {
 });
 
 // ---------- Modo bolso ----------
-function openPocket() {
-  $('#pocket').hidden = false;
-  rec.lock();
-  updatePocket();
-}
+function openPocket() { $('#pocket').hidden = false; rec.lock(); updatePocket(); }
 function updatePocket() {
   if ($('#pocket').hidden) return;
   const [d, du] = distText(rec.type, rec.dist);
   $('#pkTime').textContent = G.fmtDur(rec.activeMs / 1000);
   $('#pkDist').textContent = `${d} ${du}`;
-  $('#pkState').textContent = rec.state === 'paused' ? 'pausado' : rec.autoPaused ? 'pausa automática' : rec.weak ? 'sinal fraco' : '';
+  let st = rec.state === 'paused' ? 'pausado' : rec.autoPaused ? 'pausa automática' : rec.weak ? 'sinal fraco' : '';
+  if (nav && navInfo) st += (st ? ' · ' : '') + (navInfo.off ? 'FORA DA ROTA' : `faltam ${distText(rec.type, navInfo.remaining).join(' ')}`);
+  $('#pkState').textContent = st;
 }
 (function setupPocketHold() {
   const btn = $('#pkExit');
@@ -399,24 +675,29 @@ function updatePocket() {
 // ATIVIDADES
 // ======================================================================
 function startOfWeek(d) { const x = new Date(d); x.setHours(0, 0, 0, 0); x.setDate(x.getDate() - ((x.getDay() + 6) % 7)); return x.getTime(); }
+function periodSums(list) {
+  const now = new Date();
+  const from = { week: startOfWeek(now), month: new Date(now.getFullYear(), now.getMonth(), 1).getTime(), year: new Date(now.getFullYear(), 0, 1).getTime() };
+  const out = {};
+  for (const [k, f] of Object.entries(from)) {
+    const r = { foot: 0, water: 0, n: 0, time: 0 };
+    for (const a of list) if (a.start >= f) {
+      r.n++; r.time += a.stats?.moving || 0;
+      if (typeById(a.type).cat === 'water') r.water += a.stats?.dist || 0; else r.foot += a.stats?.dist || 0;
+    }
+    out[k] = r;
+  }
+  return out;
+}
 
 async function renderList() {
   const el = $('#view-list');
   let list = [];
   try { list = await db.listSummaries(); } catch (e) { el.innerHTML = '<p class="hint warn">Não consegui abrir o banco de dados local.</p>'; return; }
-  const now = new Date();
-  const wk = startOfWeek(now), mo = new Date(now.getFullYear(), now.getMonth(), 1).getTime(), yr = new Date(now.getFullYear(), 0, 1).getTime();
-  const sum = (from) => {
-    const r = { foot: 0, water: 0, n: 0, time: 0 };
-    for (const a of list) if (a.start >= from) {
-      r.n++; r.time += a.stats?.moving || 0;
-      if (typeById(a.type).cat === 'water') r.water += a.stats?.dist || 0; else r.foot += a.stats?.dist || 0;
-    }
-    return r;
-  };
+  const sums = periodSums(list);
   const card = (label, r) => `<div class="sum"><small>${label}</small><b>${G.num(r.foot / 1000, 1)} km</b>
       <small>${r.water ? G.num(r.water / 1852, 1) + ' mn na água · ' : ''}${r.n} ativ. · ${G.fmtDur(r.time)}</small></div>`;
-  let html = `<div class="sums">${card('Semana', sum(wk))}${card('Mês', sum(mo))}${card('Ano', sum(yr))}</div>
+  let html = `<div class="sums">${card('Semana', sums.week)}${card('Mês', sums.month)}${card('Ano', sums.year)}</div>
     <div class="row-btns"><label class="btn ghost">⬆ Importar GPX<input id="gpxIn" type="file" multiple hidden></label></div>`;
   if (!list.length) html += '<p class="empty">Nenhuma atividade ainda. Grave a primeira na aba Gravar ou importe um GPX.</p>';
   let lastMonth = '';
@@ -435,46 +716,53 @@ async function renderList() {
   $('#gpxIn').onchange = (e) => importGPX([...e.target.files]);
 }
 
+function guessType(g) {
+  const s = (g || '').toLowerCase();
+  return TYPES.find((t) => t.id === s) || (/run|corr/.test(s) ? typeById('corrida') : /hik|trilh/.test(s) ? typeById('trilha')
+    : /sail|vela/.test(s) ? typeById('vela') : /kayak|caiaq/.test(s) ? typeById('caiaque') : /row|remo/.test(s) ? typeById('remo') : typeById('caminhada'));
+}
+
 async function importGPX(files) {
-  let ok = 0;
+  let ok = 0, asRoute = 0;
   for (const f of files) {
     try {
       if (!/\.gpx$/i.test(f.name)) throw new Error('não é um arquivo .gpx');
       const g = G.parseGPX(await f.text());
-      const guess = TYPES.find((t) => g.type && (t.id === g.type || g.type.toLowerCase().includes(t.id))) ||
-        (/run|corr/i.test(g.type || '') ? typeById('corrida') : /hik|trilh/i.test(g.type || '') ? typeById('trilha') :
-          /sail|vela/i.test(g.type || '') ? typeById('vela') : /kayak|caiaq/i.test(g.type || '') ? typeById('caiaque') : typeById('caminhada'));
-      const start = g.points[0].t || f.lastModified || Date.now();
-      const act = {
-        id: 'g' + start + '-' + Math.random().toString(36).slice(2, 6),
-        type: guess.id, name: g.name, start, end: g.points.at(-1).t || start,
-        points: g.points, gaps: [], source: 'gpx', createdAt: Date.now(),
-      };
-      summarize(act);
-      await db.saveActivity(act);
+      if (g.points[0].t == null) {
+        // sem horários: é um percurso planejado, vira rota
+        await db.put('routes', RT.makeRoute(g.name, g.points, 'gpx'));
+        asRoute++; continue;
+      }
+      const start = g.points[0].t;
+      const act = { id: 'g' + start + '-' + Math.random().toString(36).slice(2, 6), type: guessType(g.type).id, name: g.name,
+        start, end: g.points.at(-1).t, points: g.points, gaps: [], source: 'gpx', createdAt: Date.now() };
+      await saveNewActivity(act);
       ok++;
     } catch (e) { toast(`${f.name}: ${e.message}`, null, 5000); }
   }
-  if (ok) toast(`${ok} atividade(s) importada(s).`);
-  renderList();
+  if (ok || asRoute) toast(`${ok ? ok + ' atividade(s) importada(s). ' : ''}${asRoute ? asRoute + ' arquivo(s) sem horário virou(aram) rota (aba Mapa).' : ''}`, null, 5000);
+  if (currentTab === 'list') renderList();
 }
 
 // ======================================================================
-// DETALHE
+// DETALHE DA ATIVIDADE
 // ======================================================================
-let detailMap = null, detailAct = null, chartMode = 'alt';
+let detailMap = null, detailAct = null, detailMarkers = [], chartMode = 'alt';
 
-async function openDetail(id) {
+async function openDetail(id, back) {
   const a = await db.getActivity(id);
   if (!a) { toast('Atividade não encontrada.'); return; }
   detailAct = a;
   chartMode = a.points.some((p) => p.alt != null) ? 'alt' : 'spd';
-  show('detail', typeById(a.type).label);
+  show('detail', typeById(a.type).label, back);
   renderDetail();
 }
 
-function renderDetail() {
+async function renderDetail() {
   const a = detailAct, t = typeById(a.type), s = a.stats || {};
+  try { detailMarkers = await db.markersOf(a.id); } catch (e) { detailMarkers = []; }
+  let gear = [], segs = [];
+  try { gear = (await db.all('gear')).filter((g) => !g.retired || g.id === a.gearId); segs = await db.all('segments'); } catch (e) { /* ignora */ }
   const [d, du] = distText(a.type, s.dist);
   const [avg, au] = speedText(a.type, s.avgSpd);
   const stat = (label, val) => `<div class="stat"><small>${label}</small><b>${val}</b></div>`;
@@ -487,7 +775,7 @@ function renderDetail() {
   ];
   if (t.cat === 'foot' || s.gain > 5) {
     cells.push(stat('Subida', `${Math.round(s.gain)} m`), stat('Descida', `${Math.round(s.loss)} m`));
-    if (s.maxAlt != null) cells.push(stat('Altitude', `${Math.round(s.minAlt)}–${Math.round(s.maxAlt)} m`));
+    if (s.maxAlt != null) cells.push(stat('Altitude', `${Math.round(s.minAlt)}–${Math.round(s.maxAlt)} m${a.altCorrected ? ' <small>(terreno)</small>' : ''}`));
   }
   const totalGap = (a.gaps || []).reduce((x, g) => x + g.dur, 0);
   const splitsRows = (s.splits || []).map((sp, i) => {
@@ -496,14 +784,31 @@ function renderDetail() {
     const label = sp.partial ? `${G.num(len / (t.dist === 'mn' ? 1852 : 1000), 2)}` : String(i + 1);
     return `<tr><td>${label}</td><td>${G.fmtDur(sp.dur)}</td><td>${speedText(a.type, v).join(' ')}</td></tr>`;
   }).join('');
+  const bestRows = Object.entries(s.best || {}).map(([D, sec]) =>
+    `<tr><td>${A.BEST_LABEL[D]}</td><td>${G.fmtDur(sec)}</td><td>${G.fmtPace(D / sec)} /km</td></tr>`).join('');
+  // segmentos que esta atividade percorreu
+  let segHtml = '';
+  if (s.hasTime && segs.length) {
+    const st = G.computeStats(a.points);
+    const hits = segs.map((sg) => ({ sg, r: A.matchSegment(sg, a, st) })).filter((x) => x.r);
+    if (hits.length) segHtml = `<h3>Segmentos percorridos</h3>` + hits.map(({ sg, r }) =>
+      `<button class="item seg-item" data-seg="${sg.id}"><span class="ti">⏱</span><span class="item-main"><b>${h(sg.name)}</b><small>${kmOrMn(sg.cat, sg.dist)}</small></span><span class="item-stats"><b>${G.fmtDur(r.time)}</b></span></button>`).join('');
+  }
+  const gal = detailMarkers.map((m) => {
+    const k = P.KINDS[m.kind] || P.KINDS.outro, tu = thumbUrl(m);
+    return `<button class="thumb ${m.is360 ? 't360' : ''}" data-m="${m.id}">${tu ? `<img src="${tu}" alt="">` : `<span>${k.icon}</span>`}</button>`;
+  }).join('');
 
   $('#view-detail').innerHTML = `
     <input id="dName" class="title-input" value="${h(a.name)}" aria-label="Nome da atividade">
     <div class="meta">${G.fmtDate(a.start)} · ${G.fmtTime(a.start)}${a.source === 'gpx' ? ' · importada de GPX' : ''}</div>
     <label class="row"><span>Tipo</span><select id="dType">${TYPES.map((x) => `<option value="${x.id}" ${x.id === a.type ? 'selected' : ''}>${x.icon} ${h(x.label)}</option>`).join('')}</select></label>
+    ${gear.length ? `<label class="row"><span>Equipamento</span><select id="dGear"><option value="">Nenhum</option>${gear.map((g) => `<option value="${g.id}" ${g.id === a.gearId ? 'selected' : ''}>${h(g.name)}</option>`).join('')}</select></label>` : ''}
     ${totalGap ? `<p class="hint warn">⚠ O GPS ficou sem sinal ${a.gaps.length} vez(es), somando ${G.fmtDur(totalGap)}, provavelmente com a tela bloqueada. Esses trechos aparecem como linha reta.</p>` : ''}
     <div class="map-wrap"><div id="detailMap" class="map tall"></div></div>
     <div class="stats-grid">${cells.join('')}</div>
+    <h3>Fotos e pontos</h3>
+    <div class="gallery">${gal}<label class="thumb add">＋<small>Fotos</small><input id="dPhotos" type="file" accept="image/*" multiple hidden></label></div>
     <div class="chart-head">
       <div class="seg-ctl">
         <button data-m="alt" class="${chartMode === 'alt' ? 'on' : ''}">Altitude</button>
@@ -511,31 +816,71 @@ function renderDetail() {
       </div>
     </div>
     <canvas id="chart" class="chart"></canvas>
+    ${bestRows ? `<h3>Melhores marcas nesta atividade</h3><table class="splits"><tbody>${bestRows}</tbody></table>` : ''}
+    ${segHtml}
     ${splitsRows ? `<h3>Parciais (${t.dist === 'mn' ? 'milha náutica' : 'km'})</h3>
       <table class="splits"><thead><tr><th>${t.dist === 'mn' ? 'mn' : 'km'}</th><th>Tempo</th><th>${t.speed === 'pace' ? 'Ritmo' : 'Velocidade'}</th></tr></thead><tbody>${splitsRows}</tbody></table>` : ''}
+    <h3>Ações</h3>
     <div class="row-btns">
+      <button id="dAlt" class="ghost">⛰ Corrigir altitude</button>
+      <button id="dRoute" class="ghost">🧭 Salvar como rota</button>
+      <button id="dSeg" class="ghost" ${s.hasTime ? '' : 'disabled'}>⏱ Criar segmento</button>
       <button id="dGpx" class="ghost">⬇ Exportar GPX</button>
       <button id="dDel" class="danger">Excluir</button>
     </div>`;
 
   if (detailMap) { detailMap.remove(); detailMap = null; }
   detailMap = makeMap($('#detailMap'));
-  const segs = segmentsOf(a.points);
-  const line = L.polyline(segs, { color: '#ff6b35', weight: 5 }).addTo(detailMap);
+  const line = L.polyline(segmentsOf(a.points), { color: '#ff6b35', weight: 5 }).addTo(detailMap);
   L.circleMarker(ll(a.points[0]), { radius: 7, color: '#fff', weight: 2, fillColor: '#2ecc71', fillOpacity: 1 }).addTo(detailMap).bindTooltip('Início');
   L.circleMarker(ll(a.points.at(-1)), { radius: 7, color: '#fff', weight: 2, fillColor: '#e74c3c', fillOpacity: 1 }).addTo(detailMap).bindTooltip('Fim');
-  setTimeout(() => { detailMap.invalidateSize(); detailMap.fitBounds(line.getBounds(), { padding: [24, 24] }); }, 60);
+  addMarkersTo(detailMap, detailMarkers, renderDetail);
+  setTimeout(() => { if (!detailMap) return; detailMap.invalidateSize(); detailMap.fitBounds(line.getBounds(), { padding: [24, 24] }); }, 60);
 
   drawDetailChart();
   $$('.seg-ctl button').forEach((b) => (b.onclick = () => { chartMode = b.dataset.m; $$('.seg-ctl button').forEach((x) => x.classList.toggle('on', x === b)); drawDetailChart(); }));
-
+  $$('.gallery .thumb[data-m]').forEach((b) => (b.onclick = () => { const m = detailMarkers.find((x) => x.id === b.dataset.m); if (m) openMarker(m, renderDetail); }));
+  $$('.seg-item').forEach((b) => (b.onclick = () => openSegment(b.dataset.seg)));
+  $('#dPhotos').onchange = async (e) => { const files = [...e.target.files]; if (files.length && (await addPhotos(files, a))) renderDetail(); };
   $('#dName').onchange = async (e) => { a.name = e.target.value.trim() || defaultName(a.type, a.start); await db.saveActivity(a); toast('Nome salvo.'); };
   $('#dType').onchange = async (e) => { a.type = e.target.value; summarize(a); await db.saveActivity(a); $('#title').textContent = typeById(a.type).label; renderDetail(); toast('Tipo alterado.'); };
-  $('#dGpx').onclick = () => shareFile(G.toGPX(a), `${(a.name || 'trivect').replace(/[^\p{L}\p{N} _-]/gu, '').trim() || 'trivect'}.gpx`, 'application/gpx+xml');
-  $('#dDel').onclick = async () => {
-    const ok = await ask(`Excluir “${h(a.name)}”? Não dá para desfazer.`, [{ label: 'Excluir', value: true, cls: 'danger' }, { label: 'Cancelar', value: false }]);
-    if (ok) { await db.deleteActivity(a.id); toast('Atividade excluída.'); show('list'); }
+  if ($('#dGear')) $('#dGear').onchange = async (e) => { a.gearId = e.target.value || null; await db.saveActivity(a); toast('Equipamento salvo.'); };
+  $('#dGpx').onclick = () => shareFile(G.toGPX(a), `${safeName(a.name)}.gpx`, 'application/gpx+xml');
+  $('#dAlt').onclick = () => correctAltitude(a);
+  $('#dRoute').onclick = async () => {
+    const name = await prompt('Nome da rota', a.name);
+    if (!name) return;
+    const pts = A.simplify(a.points, 4, true).map((i) => ({ lat: a.points[i].lat, lon: a.points[i].lon, alt: a.points[i].alt }));
+    await db.put('routes', RT.makeRoute(name, pts, 'activity'));
+    toast('Rota salva. Ela aparece na aba Mapa e na tela Gravar.');
   };
+  $('#dSeg').onclick = () => createSegment(a);
+  $('#dDel').onclick = async () => {
+    const extra = detailMarkers.length ? ` As ${detailMarkers.length} fotos/pontos desta atividade também serão excluídos.` : '';
+    const ok = await ask(`Excluir “${h(a.name)}”?${extra} Não dá para desfazer.`, [{ label: 'Excluir', value: true, cls: 'danger' }, { label: 'Cancelar', value: false }]);
+    if (ok) {
+      for (const m of detailMarkers) await db.del('markers', m.id);
+      await db.deleteActivity(a.id); toast('Atividade excluída.'); show('list');
+    }
+  };
+}
+
+async function correctAltitude(a) {
+  const ok = await ask(`<b>Corrigir altitude pelo terreno</b><br><br>O GPS do celular erra bastante na altitude. Esta opção troca a altitude de cada ponto pela de um mapa de relevo (Open-Meteo, resolução de cerca de 90 m) e recalcula subida e descida. Precisa de internet.${a.altCorrected ? '<br><br>Esta atividade já foi corrigida. Você pode voltar à altitude original do GPS.' : ''}`,
+    [{ label: 'Corrigir', value: 'fix', cls: 'primary' }, ...(a.altCorrected ? [{ label: 'Voltar ao GPS', value: 'undo' }] : []), { label: 'Cancelar', value: null }]);
+  if (!ok) return;
+  if (ok === 'undo') {
+    for (const p of a.points) if ('altGps' in p) { p.alt = p.altGps; delete p.altGps; }
+    a.altCorrected = false;
+  } else {
+    toast('Buscando altitude do terreno…', null, 8000);
+    try {
+      const el = await RT.demElevations(a.points);
+      a.points.forEach((p, i) => { if (!('altGps' in p)) p.altGps = p.alt; p.alt = el[i]; });
+      a.altCorrected = true;
+    } catch (e) { toast('Não foi possível: ' + e.message + '. Verifique a internet.', null, 5000); return; }
+  }
+  summarize(a); await db.saveActivity(a); renderDetail(); toast('Altitude atualizada.');
 }
 
 function drawDetailChart() {
@@ -549,7 +894,7 @@ function drawDetailChart() {
   drawChart(cv, xs, ys, color, unit, typeById(a.type).dist);
 }
 
-function drawChart(cv, xs, ys, color, unit, xUnit) {
+function drawChart(cv, xs, ys, color, unit, xUnit, hl) {
   const dpr = window.devicePixelRatio || 1;
   const W = cv.clientWidth || 320, H = cv.clientHeight || 160;
   cv.width = W * dpr; cv.height = H * dpr;
@@ -568,6 +913,7 @@ function drawChart(cv, xs, ys, color, unit, xUnit) {
   const xMax = xs.at(-1) || 1;
   const X = (x) => L0 + (x / xMax) * (W - L0 - R0);
   const Y = (y) => T0 + (1 - (y - lo) / (hi - lo)) * (H - T0 - B0);
+  if (hl) { c.fillStyle = 'rgba(30,144,255,.18)'; c.fillRect(X(xs[hl[0]]), T0, X(xs[hl[1]]) - X(xs[hl[0]]), H - T0 - B0); c.fillStyle = fg; }
   c.beginPath();
   let started = false, firstX = 0, lastX = 0;
   for (let i = 0; i < xs.length; i++) {
@@ -587,6 +933,363 @@ function drawChart(cv, xs, ys, color, unit, xUnit) {
   c.fillText(endLabel, W - R0 - c.measureText(endLabel).width, H - 5);
 }
 
+// ---------- Criar segmento ----------
+function createSegment(a) {
+  const n = a.points.length;
+  const st = G.computeStats(a.points);
+  const f = openFull(`
+    <div class="full-head"><b>Criar segmento</b><small>Escolha o início e o fim do trecho que você quer comparar nas próximas vezes.</small></div>
+    <div id="segMap" class="full-map short"></div>
+    <div class="seg-pick">
+      <label>Início <input id="segA" type="range" min="0" max="${n - 1}" value="${Math.floor(n * 0.25)}"></label>
+      <label>Fim <input id="segB" type="range" min="0" max="${n - 1}" value="${Math.floor(n * 0.75)}"></label>
+      <p id="segInfo" class="center"></p>
+      <input id="segName" class="text-in" placeholder="Nome do segmento (ex.: Subida do mirante)">
+    </div>
+    <div class="full-foot"><button id="segCancel" class="ghost">Cancelar</button><button id="segOk" class="primary">Salvar segmento</button></div>`);
+  const m = makeMap($('#segMap'));
+  const base = L.polyline(segmentsOf(a.points), { color: '#888', weight: 4 }).addTo(m);
+  const sel = L.polyline([], { color: '#1e90ff', weight: 7 }).addTo(m);
+  setTimeout(() => { m.invalidateSize(); m.fitBounds(base.getBounds(), { padding: [20, 20] }); }, 50);
+  const upd = () => {
+    let i0 = +$('#segA').value, i1 = +$('#segB').value;
+    if (i1 < i0) [i0, i1] = [i1, i0];
+    sel.setLatLngs(a.points.slice(i0, i1 + 1).map(ll));
+    const d = st.cum[i1] - st.cum[i0];
+    $('#segInfo').textContent = `${kmOrMn(typeById(a.type).cat, d)} · ${G.fmtDur(st.mov[i1] - st.mov[i0])} nesta atividade`;
+    return [i0, i1, d];
+  };
+  $('#segA').oninput = upd; $('#segB').oninput = upd; upd();
+  $('#segCancel').onclick = () => { m.remove(); f.close(); };
+  $('#segOk').onclick = async () => {
+    const [i0, i1, d] = upd();
+    if (d < 100) { toast('O segmento precisa ter pelo menos 100 m.'); return; }
+    const name = $('#segName').value.trim() || `Segmento de ${G.fmtDate(a.start)}`;
+    await db.put('segments', A.makeSegment(name, a, i0, i1));
+    m.remove(); f.close(); toast('Segmento criado. Veja na aba Progresso.'); renderDetail();
+  };
+}
+
+async function openSegment(id) {
+  const sg = await db.get('segments', id);
+  if (!sg) return;
+  toast('Procurando suas passagens…', null, 2000);
+  const acts = (await db.getAllActivities()).filter((x) => typeById(x.type).cat === sg.cat);
+  const efforts = [];
+  for (const a of acts) { const r = A.matchSegment(sg, a); if (r) efforts.push({ ...r, name: a.name, type: a.type }); }
+  efforts.sort((x, y) => x.time - y.time);
+  const rows = efforts.slice(0, 20).map((e, i) => `<tr data-a="${e.actId}"><td>${i + 1}º</td><td>${G.fmtDur(e.time)}</td><td>${G.fmtDate(e.t)}</td><td>${typeById(e.type).icon}</td></tr>`).join('');
+  const f = openFull(`
+    <div class="full-head"><b>⏱ ${h(sg.name)}</b><small>${kmOrMn(sg.cat, sg.dist)} · ${efforts.length} passagem(ns)</small></div>
+    <div id="sgMap" class="full-map short"></div>
+    <div class="scroll-pad">${rows ? `<table class="splits clickable"><thead><tr><th></th><th>Tempo</th><th>Data</th><th></th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="empty">Nenhuma passagem encontrada.</p>'}</div>
+    <div class="full-foot"><button id="sgDel" class="danger">Excluir segmento</button><button id="sgClose" class="primary">Fechar</button></div>`);
+  const m = makeMap($('#sgMap'));
+  const line = L.polyline(sg.points.map(ll), { color: '#1e90ff', weight: 6 }).addTo(m);
+  setTimeout(() => { m.invalidateSize(); m.fitBounds(line.getBounds(), { padding: [20, 20] }); }, 50);
+  const close = () => { m.remove(); f.close(); };
+  $('#sgClose').onclick = close;
+  $$('tr[data-a]', f.el).forEach((tr) => (tr.onclick = () => { close(); openDetail(tr.dataset.a, 'progress'); }));
+  $('#sgDel').onclick = async () => {
+    const ok = await ask(`Excluir o segmento “${h(sg.name)}”? As atividades não são afetadas.`, [{ label: 'Excluir', value: true, cls: 'danger' }, { label: 'Cancelar', value: false }]);
+    if (ok) { await db.del('segments', sg.id); close(); if (currentTab === 'progress') renderProgress(); }
+  };
+}
+
+// ======================================================================
+// PROGRESSO: metas, recordes, segmentos, equipamentos
+// ======================================================================
+async function renderProgress() {
+  const el = $('#view-progress');
+  const list = await db.listSummaries();
+  const sums = periodSums(list);
+  const g = S.goals;
+  const bar = (label, val, goal, unit) => {
+    if (!goal) return '';
+    const pct = Math.min(100, (val / goal) * 100);
+    return `<div class="goal"><div class="goal-top"><span>${label}</span><b>${G.num(val, 1)} / ${G.num(goal, 0)} ${unit}</b></div>
+      <div class="bar"><div style="width:${pct}%"></div></div></div>`;
+  };
+  const goalsHtml = [
+    bar('Semana · a pé', sums.week.foot / 1000, g.weekFoot, 'km'), bar('Mês · a pé', sums.month.foot / 1000, g.monthFoot, 'km'),
+    bar('Semana · na água', sums.week.water / 1852, g.weekWater, 'mn'), bar('Mês · na água', sums.month.water / 1852, g.monthWater, 'mn'),
+  ].join('') || '<p class="hint">Nenhuma meta definida.</p>';
+
+  // Recordes por grupo
+  const groups = {};
+  for (const a of list) { const k = A.groupOf(a.type); (groups[k] = groups[k] || []).push(a); }
+  let recHtml = '';
+  for (const [gk, acts] of Object.entries(groups)) {
+    const cat = typeById(acts[0].type).cat;
+    const maxBy = (f) => acts.reduce((b, a) => (f(a) > (b ? f(b) : -Infinity) ? a : b), null);
+    const rows = [];
+    const link = (a, val) => `<td><a href="#" data-a="${a.id}">${val}</a></td><td class="dt">${new Date(a.start).toLocaleDateString('pt-BR', { day: '2-digit', month: '2-digit', year: '2-digit' })}</td>`;
+    if (cat === 'foot') {
+      for (const D of A.BEST_DIST) {
+        let best = null;
+        for (const a of acts) { const t = a.stats?.best?.[D]; if (t && (!best || t < best.t)) best = { a, t }; }
+        if (best) rows.push(`<tr><td>${A.BEST_LABEL[D]}</td>${link(best.a, `${G.fmtDur(best.t)} <small>(${G.fmtPace(D / best.t)}/km)</small>`)}</tr>`);
+      }
+      const gmax = maxBy((a) => a.stats?.gain || 0);
+      if (gmax && gmax.stats.gain > 0) rows.push(`<tr><td>Maior subida</td>${link(gmax, Math.round(gmax.stats.gain) + ' m')}</tr>`);
+    } else {
+      const smax = maxBy((a) => a.stats?.bestSpd10 || 0);
+      if (smax && smax.stats.bestSpd10) rows.push(`<tr><td>Velocidade máx. (10 s)</td>${link(smax, speedText(smax.type, smax.stats.bestSpd10).join(' '))}</tr>`);
+    }
+    const dmax = maxBy((a) => a.stats?.dist || 0);
+    if (dmax) rows.push(`<tr><td>Maior distância</td>${link(dmax, kmOrMn(cat, dmax.stats.dist))}</tr>`);
+    const tmax = maxBy((a) => a.stats?.moving || 0);
+    if (tmax && tmax.stats.moving) rows.push(`<tr><td>Mais tempo</td>${link(tmax, G.fmtDur(tmax.stats.moving))}</tr>`);
+    recHtml += `<h4>${h(A.GROUP_LABEL(gk))}</h4><table class="splits rec">${rows.join('')}</table>`;
+  }
+
+  const segs = await db.all('segments');
+  const gear = await db.all('gear');
+  const gearKm = (gr) => (gr.baseKm || 0) * 1000 + list.filter((a) => a.gearId === gr.id).reduce((x, a) => x + (a.stats?.dist || 0), 0);
+
+  el.innerHTML = `
+    <h3>Metas</h3>${goalsHtml}<button id="pgGoals" class="ghost wide">🎯 Definir metas</button>
+    <h3>Recordes pessoais</h3>${recHtml || '<p class="hint">Grave atividades para ver seus recordes.</p>'}
+    <h3>Segmentos</h3>
+    ${segs.length ? segs.map((sg) => `<button class="item" data-seg="${sg.id}"><span class="ti">⏱</span><span class="item-main"><b>${h(sg.name)}</b><small>${kmOrMn(sg.cat, sg.dist)}</small></span><span class="item-stats">›</span></button>`).join('')
+      : '<p class="hint">Crie um segmento a partir de uma atividade (botão “Criar segmento”). O Trivect compara automaticamente todas as vezes em que você passar por ele.</p>'}
+    <h3>Equipamentos</h3>
+    ${gear.map((gr) => {
+      const km = gearKm(gr) / 1000;
+      const pct = gr.limitKm ? Math.min(100, (km / gr.limitKm) * 100) : 0;
+      return `<button class="item gear-item" data-g="${gr.id}"><span class="ti">${gr.kind === 'barco' ? '⛵' : gr.kind === 'remo' ? '🛶' : gr.kind === 'tenis' ? '👟' : '🎒'}</span>
+        <span class="item-main"><b>${h(gr.name)}${gr.retired ? ' (aposentado)' : ''}</b><small>${G.num(km, 0)} km${gr.limitKm ? ` de ${gr.limitKm} km` : ''}</small>
+        ${gr.limitKm ? `<span class="bar small ${pct >= 100 ? 'over' : ''}"><span style="width:${pct}%"></span></span>` : ''}</span><span class="item-stats">›</span></button>`;
+    }).join('')}
+    <button id="pgGear" class="ghost wide">＋ Adicionar equipamento</button>`;
+  $$('a[data-a]', el).forEach((x) => (x.onclick = (e) => { e.preventDefault(); openDetail(x.dataset.a, 'progress'); }));
+  $$('.item[data-seg]', el).forEach((b) => (b.onclick = () => openSegment(b.dataset.seg)));
+  $$('.gear-item', el).forEach((b) => (b.onclick = () => editGear(gear.find((x) => x.id === b.dataset.g))));
+  $('#pgGear').onclick = () => editGear(null);
+  $('#pgGoals').onclick = editGoals;
+}
+
+async function editGoals() {
+  const g = S.goals;
+  const inp = (id, label, v, unit) => `<label class="row"><span>${label}</span><span class="inl"><input id="${id}" type="number" inputmode="decimal" min="0" value="${v || ''}" class="num-in"> ${unit}</span></label>`;
+  const r = await ask('<b>Metas</b> (deixe vazio para não usar)', [
+    { label: 'Salvar', cls: 'primary', value: (m) => ({ weekFoot: +$('#gWF', m).value || 0, monthFoot: +$('#gMF', m).value || 0, weekWater: +$('#gWW', m).value || 0, monthWater: +$('#gMW', m).value || 0 }) },
+    { label: 'Cancelar', value: null }],
+  inp('gWF', 'Semana a pé', g.weekFoot, 'km') + inp('gMF', 'Mês a pé', g.monthFoot, 'km') + inp('gWW', 'Semana na água', g.weekWater, 'mn') + inp('gMW', 'Mês na água', g.monthWater, 'mn'));
+  if (r) { S.goals = r; saveSettings(); renderProgress(); }
+}
+
+async function editGear(gr) {
+  const isNew = !gr;
+  gr = gr || { id: db.uid('g'), name: '', kind: 'tenis', defaultFor: [], limitKm: 700, baseKm: 0, retired: false };
+  const kinds = { tenis: 'Tênis', barco: 'Barco', remo: 'Remo / caiaque', outro: 'Outro' };
+  const r = await ask(`<b>${isNew ? 'Novo equipamento' : 'Editar equipamento'}</b>`, [
+    { label: 'Salvar', cls: 'primary', value: (m) => ({
+      name: $('#grName', m).value.trim(), kind: $('#grKind', m).value, limitKm: +$('#grLim', m).value || 0, baseKm: +$('#grBase', m).value || 0,
+      retired: $('#grRet', m).checked, defaultFor: $$('.grType:checked', m).map((x) => x.value) }) },
+    ...(isNew ? [] : [{ label: 'Excluir', cls: 'danger', value: 'del' }]),
+    { label: 'Cancelar', value: null }],
+  `<input id="grName" class="text-in" placeholder="Nome (ex.: Tênis de trilha)" value="${h(gr.name)}">
+   <label class="row"><span>Tipo</span><select id="grKind">${Object.entries(kinds).map(([k, v]) => `<option value="${k}" ${k === gr.kind ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+   <label class="row"><span>Limite de uso<small>Aviso de troca</small></span><span class="inl"><input id="grLim" type="number" class="num-in" value="${gr.limitKm || ''}"> km</span></label>
+   <label class="row"><span>Já usado antes<small>Distância anterior ao Trivect</small></span><span class="inl"><input id="grBase" type="number" class="num-in" value="${gr.baseKm || ''}"> km</span></label>
+   <p class="hint">Usar automaticamente em:</p>
+   <div class="checks">${TYPES.map((t) => `<label><input type="checkbox" class="grType" value="${t.id}" ${gr.defaultFor.includes(t.id) ? 'checked' : ''}> ${t.icon} ${h(t.label)}</label>`).join('')}</div>
+   <label class="row"><span>Aposentado</span><input id="grRet" type="checkbox" class="switch" ${gr.retired ? 'checked' : ''}></label>`);
+  if (r === 'del') { await db.del('gear', gr.id); renderProgress(); return; }
+  if (!r) return;
+  if (!r.name) { toast('Dê um nome ao equipamento.'); return; }
+  await db.put('gear', { ...gr, ...r });
+  renderProgress();
+}
+
+// ======================================================================
+// MAPA: mapa de calor, fotos/pontos e rotas
+// ======================================================================
+let bigMap = null;
+async function renderMapTab() {
+  const el = $('#view-map');
+  const F = S.mapFilter;
+  const routes = (await db.all('routes')).sort((a, b) => b.createdAt - a.createdAt);
+  el.innerHTML = `
+    <div class="chips">
+      ${[['foot', '🚶 A pé'], ['water', '⛵ Água'], ['markers', '📷 Fotos e pontos'], ['routes', '🧭 Rotas']].map(([k, l]) => `<button data-f="${k}" class="chip ${F[k] ? 'on' : ''}">${l}</button>`).join('')}
+    </div>
+    <div class="map-wrap"><div id="bigMap" class="map xl"></div></div>
+    <div class="row-btns">
+      <button id="mpPlan" class="primary">＋ Planejar rota</button>
+      <label class="btn ghost">⬆ Importar rota<input id="mpGpx" type="file" multiple hidden></label>
+      <label class="btn ghost">📷 Fotos no mapa<input id="mpPhotos" type="file" accept="image/*" multiple hidden></label>
+    </div>
+    <h3>Rotas</h3>
+    ${routes.length ? routes.map((r) => `<button class="item" data-r="${r.id}"><span class="ti">🧭</span><span class="item-main"><b>${h(r.name)}</b>
+      <small>${G.num(r.dist / 1000, 1)} km${r.gain ? ` · ${Math.round(r.gain)} m de subida` : ''}${r.offline ? ' · mapa offline ✓' : ''}</small></span><span class="item-stats">›</span></button>`).join('')
+      : '<p class="hint">Nenhuma rota. Planeje uma tocando no mapa, importe um GPX (por exemplo, do Wikiloc) ou salve uma atividade como rota.</p>'}`;
+  if (bigMap) { bigMap.remove(); bigMap = null; }
+  bigMap = makeMap($('#bigMap'), { preferCanvas: true });
+  const bounds = L.latLngBounds([]);
+  const renderer = L.canvas({ padding: 0.5 });
+  const list = await db.listSummaries();
+  for (const a of list) {
+    const cat = typeById(a.type).cat;
+    if (!F[cat] || !a.track || a.track.length < 2) continue;
+    const line = L.polyline(a.track, { renderer, color: cat === 'water' ? '#1e90ff' : '#ff6b35', weight: 3, opacity: 0.35 }).addTo(bigMap);
+    line.on('click', () => openDetail(a.id, 'map'));
+    bounds.extend(line.getBounds());
+  }
+  if (F.routes) for (const r of routes) {
+    const line = L.polyline(r.points.map(ll), { color: '#a66bff', weight: 4, opacity: 0.8, dashArray: '6 6' }).addTo(bigMap);
+    line.on('click', () => openRoute(r.id));
+    bounds.extend(line.getBounds());
+  }
+  if (F.markers) {
+    const ms = await db.all('markers');
+    addMarkersTo(bigMap, ms, renderMapTab);
+    for (const m of ms) if (m.lat != null) bounds.extend([m.lat, m.lon]);
+  }
+  setTimeout(() => {
+    if (!bigMap) return;
+    bigMap.invalidateSize();
+    if (bounds.isValid()) bigMap.fitBounds(bounds, { padding: [20, 20], maxZoom: 15 });
+    else bigMap.setView(rec.lastFix ? [rec.lastFix.lat, rec.lastFix.lon] : [-15.8, -47.9], rec.lastFix ? 13 : 4);
+  }, 60);
+  $$('.chip', el).forEach((b) => (b.onclick = () => { S.mapFilter[b.dataset.f] = !S.mapFilter[b.dataset.f]; saveSettings(); renderMapTab(); }));
+  $$('.item[data-r]', el).forEach((b) => (b.onclick = () => openRoute(b.dataset.r)));
+  $('#mpPlan').onclick = planRoute;
+  $('#mpGpx').onchange = async (e) => {
+    let n = 0;
+    for (const f of e.target.files) {
+      try { const g = G.parseGPX(await f.text()); await db.put('routes', RT.makeRoute(g.name, g.points, 'gpx')); n++; }
+      catch (err) { toast(`${f.name}: ${err.message}`, null, 5000); }
+    }
+    if (n) toast(`${n} rota(s) importada(s).`);
+    renderMapTab();
+  };
+  $('#mpPhotos').onchange = async (e) => { const files = [...e.target.files]; if (files.length && (await addPhotos(files, null))) renderMapTab(); };
+}
+
+// ---------- Planejar rota ----------
+function planRoute() {
+  const pts = [];
+  const f = openFull(`
+    <div class="full-head"><b>Planejar rota</b><small>Toque no mapa para adicionar pontos. As retas entre os pontos não seguem as trilhas, então coloque pontos nas curvas.</small></div>
+    <div id="planMap" class="full-map"></div>
+    <div class="plan-info" id="planInfo">0 pontos · 0,0 km</div>
+    <div class="full-foot wrap">
+      <button id="plUndo" class="ghost">↶ Desfazer</button><button id="plClear" class="ghost">Limpar</button>
+      <button id="plCancel" class="ghost">Cancelar</button><button id="plSave" class="primary">Salvar</button></div>`);
+  const m = makeMap($('#planMap'));
+  const c = rec.lastFix;
+  m.setView(c ? [c.lat, c.lon] : [-15.8, -47.9], c ? 14 : 4);
+  if (!c && navigator.geolocation) navigator.geolocation.getCurrentPosition((p) => m.setView([p.coords.latitude, p.coords.longitude], 14), () => {}, { timeout: 8000 });
+  const line = L.polyline([], { color: '#a66bff', weight: 5 }).addTo(m);
+  const dots = L.layerGroup().addTo(m);
+  const redraw = () => {
+    line.setLatLngs(pts.map(ll)); dots.clearLayers();
+    pts.forEach((p, i) => L.circleMarker(ll(p), { radius: i === 0 || i === pts.length - 1 ? 7 : 4, color: '#fff', weight: 2, fillColor: i === 0 ? '#2ecc71' : '#a66bff', fillOpacity: 1 }).addTo(dots));
+    $('#planInfo').textContent = `${pts.length} pontos · ${G.num(RT.routeStats(pts).dist / 1000, 2)} km`;
+  };
+  setTimeout(() => m.invalidateSize(), 50);
+  m.on('click', (e) => { pts.push({ lat: e.latlng.lat, lon: e.latlng.lng, alt: null }); redraw(); });
+  $('#plUndo').onclick = () => { pts.pop(); redraw(); };
+  $('#plClear').onclick = () => { pts.length = 0; redraw(); };
+  $('#plCancel').onclick = () => { m.remove(); f.close(); };
+  $('#plSave').onclick = async () => {
+    if (pts.length < 2) { toast('Adicione pelo menos 2 pontos.'); return; }
+    const name = await prompt('Nome da rota', `Rota de ${G.fmtDate(Date.now())}`);
+    if (!name) return;
+    // adensa a linha (um ponto a cada ~30 m) para o perfil de altitude e a navegação
+    const dense = [];
+    for (let i = 0; i < pts.length - 1; i++) {
+      const a = pts[i], b = pts[i + 1], n = Math.max(1, Math.ceil(G.dist(a, b) / 30));
+      for (let k = 0; k < n; k++) dense.push({ lat: a.lat + (b.lat - a.lat) * k / n, lon: a.lon + (b.lon - a.lon) * k / n, alt: null });
+    }
+    dense.push({ ...pts.at(-1) });
+    try { const el = await RT.demElevations(dense); dense.forEach((p, i) => (p.alt = el[i])); }
+    catch (e) { toast('Rota salva sem altitude (sem internet).', null, 4000); }
+    const r = RT.makeRoute(name, dense, 'plan');
+    await db.put('routes', r);
+    m.remove(); f.close(); renderMapTab(); openRoute(r.id);
+  };
+}
+
+// ---------- Detalhe da rota ----------
+let routeMap = null;
+async function openRoute(id) {
+  const r = await db.get('routes', id);
+  if (!r) return;
+  show('route', 'Rota');
+  const el = $('#view-route');
+  const hasAlt = r.points.some((p) => p.alt != null);
+  el.innerHTML = `
+    <input id="rName" class="title-input" value="${h(r.name)}">
+    <div class="meta">${{ gpx: 'Importada de GPX', plan: 'Planejada no Trivect', activity: 'Criada a partir de uma atividade' }[r.source] || ''}</div>
+    <div class="map-wrap"><div id="routeMap" class="map tall"></div></div>
+    <div class="stats-grid">
+      <div class="stat"><small>Distância</small><b>${G.num(r.dist / 1000, 2)} km</b></div>
+      <div class="stat"><small>Subida / descida</small><b>${hasAlt ? `${Math.round(r.gain)} / ${Math.round(r.loss)} m` : '—'}</b></div>
+      <div class="stat"><small>Tempo estimado a pé</small><b>${G.fmtDur(naismith(r))}</b></div>
+      <div class="stat"><small>Mapa offline</small><b>${r.offline ? 'baixado ✓' : 'não'}</b></div>
+    </div>
+    ${hasAlt ? '<canvas id="rChart" class="chart" style="margin-top:12px"></canvas>' : ''}
+    <button id="rFollow" class="primary big">🧭 Seguir esta rota</button>
+    <div class="row-btns">
+      <button id="rOffline" class="ghost">⬇ Baixar mapa offline</button>
+      <button id="rRev" class="ghost">⇄ Inverter</button>
+      <button id="rAlt" class="ghost">⛰ Altitude do terreno</button>
+      <button id="rGpx" class="ghost">⬇ Exportar GPX</button>
+      <button id="rDel" class="danger">Excluir</button>
+    </div>`;
+  if (routeMap) { routeMap.remove(); routeMap = null; }
+  routeMap = makeMap($('#routeMap'));
+  const line = L.polyline(r.points.map(ll), { color: '#a66bff', weight: 5 }).addTo(routeMap);
+  L.circleMarker(ll(r.points[0]), { radius: 7, color: '#fff', weight: 2, fillColor: '#2ecc71', fillOpacity: 1 }).addTo(routeMap);
+  L.circleMarker(ll(r.points.at(-1)), { radius: 7, color: '#fff', weight: 2, fillColor: '#e74c3c', fillOpacity: 1 }).addTo(routeMap);
+  setTimeout(() => { if (!routeMap) return; routeMap.invalidateSize(); routeMap.fitBounds(line.getBounds(), { padding: [24, 24] }); }, 60);
+  if (hasAlt) {
+    const cum = RT.routeStats(r.points).cum.map((x) => x / 1000);
+    drawChart($('#rChart'), cum, G.smoothAlt(r.points, 1), '#a66bff', 'm', 'km');
+  }
+  $('#rName').onchange = async (e) => { r.name = e.target.value.trim() || r.name; await db.put('routes', r); toast('Nome salvo.'); };
+  $('#rFollow').onclick = () => { S.followRouteId = r.id; saveSettings(); show('record'); toast(`Rota “${r.name}” selecionada. Escolha a atividade e toque em Iniciar.`, null, 5000); };
+  $('#rRev').onclick = async () => { const rv = RT.reverseRoute(r); await db.put('routes', rv); openRoute(rv.id); toast('Rota invertida criada.'); };
+  $('#rGpx').onclick = () => shareFile(G.toGPX({ name: r.name, type: 'rota', points: r.points.map((p) => ({ ...p, t: null, s: 0 })) }), `${safeName(r.name)}.gpx`, 'application/gpx+xml');
+  $('#rAlt').onclick = async () => {
+    toast('Buscando altitude do terreno…', null, 8000);
+    try { const elv = await RT.demElevations(r.points); r.points.forEach((p, i) => (p.alt = elv[i])); const st = RT.routeStats(r.points); r.gain = st.gain; r.loss = st.loss; await db.put('routes', r); openRoute(r.id); toast('Altitude atualizada.'); }
+    catch (e) { toast('Não foi possível: verifique a internet.'); }
+  };
+  $('#rOffline').onclick = () => downloadOffline(r);
+  $('#rDel').onclick = async () => {
+    const ok = await ask(`Excluir a rota “${h(r.name)}”?`, [{ label: 'Excluir', value: true, cls: 'danger' }, { label: 'Cancelar', value: false }]);
+    if (ok) { await db.del('routes', r.id); if (S.followRouteId === r.id) { S.followRouteId = null; saveSettings(); } show('map'); }
+  };
+}
+
+// Regra de Naismith (5 km/h + 1 h a cada 600 m de subida)
+const naismith = (r) => r.dist / (5000 / 3600) + (r.gain || 0) / 600 * 3600;
+
+async function downloadOffline(r) {
+  const layer = S.baseLayer in TILE_URL ? S.baseLayer : 'topo';
+  let zMax = 16;
+  let tiles = RT.corridorTiles(r.points, 12, zMax);
+  while (tiles.length > 2500 && zMax > 14) { zMax--; tiles = RT.corridorTiles(r.points, 12, zMax); }
+  const mb = (tiles.length * (layer === 'sat' ? 25 : 18)) / 1024;
+  const ok = await ask(`<b>Baixar mapa offline</b><br><br>Mapa <b>${LAYER_NAMES[layer]}</b> ao longo da rota, até o zoom ${zMax}: cerca de ${tiles.length} blocos (~${G.num(mb, 0)} MB).<br><br>Use Wi-Fi. Para trocar o tipo de mapa, mude a camada em qualquer mapa e volte aqui.<br><br><small>Os servidores de mapas gratuitos pedem uso moderado, por isso o download é limitado ao entorno da rota.</small>`,
+    [{ label: 'Baixar', value: true, cls: 'primary' }, { label: 'Cancelar', value: false }]);
+  if (!ok) return;
+  const ctl = new AbortController();
+  const bar = $('#toast');
+  const res = await RT.prefetchTiles(tiles, TILE_URL[layer], (d, n) => {
+    bar.hidden = false; bar.textContent = `Baixando mapa offline… ${Math.round((d / n) * 100)}% (toque para cancelar)`;
+    bar.onclick = () => ctl.abort(); clearTimeout(toastTimer);
+  }, ctl.signal);
+  bar.hidden = true;
+  if (!ctl.signal.aborted && res.failed < tiles.length * 0.2) { r.offline = layer; await db.put('routes', r); }
+  toast(ctl.signal.aborted ? 'Download cancelado.' : `Mapa offline pronto${res.failed ? ` (${res.failed} blocos falharam)` : ''}.`, null, 5000);
+  if (currentTab === 'route') openRoute(r.id);
+}
+
 // ======================================================================
 // AJUSTES
 // ======================================================================
@@ -604,40 +1307,68 @@ async function renderSettings() {
   el.innerHTML = `
     <h3>Gravação</h3>
     <label class="row"><span>Pausa automática<small>Só para atividades a pé</small></span><input type="checkbox" id="sAuto" class="switch" ${S.autoPause ? 'checked' : ''}></label>
-    <label class="row"><span>Avisos por voz<small>A cada km ou milha náutica</small></span><input type="checkbox" id="sVoice" class="switch" ${S.voice ? 'checked' : ''}></label>
+    <label class="row"><span>Avisos por voz<small>A cada km/milha e ao sair da rota</small></span><input type="checkbox" id="sVoice" class="switch" ${S.voice ? 'checked' : ''}></label>
     <label class="row"><span>Precisão mínima do GPS<small>Pontos piores que isso são ignorados</small></span>
       <select id="sAcc">${[15, 20, 30, 50].map((v) => `<option value="${v}" ${S.maxAcc === v ? 'selected' : ''}>${v} m</option>`).join('')}</select></label>
     <button id="sTestGps" class="ghost wide">📡 Testar GPS e tela acesa</button>
-    <button id="sTestVoice" class="ghost wide">🔊 Testar voz</button>
+    <button id="sTestVoice" class="ghost wide">🔊 Testar voz e bipe</button>
 
     <h3>Dados</h3>
     <p class="hint">Tudo fica guardado só neste iPhone. ${h(storage)}${persisted ? ' · armazenamento protegido ✓' : ''}</p>
+    <label class="row"><span>Incluir fotos no backup<small>O arquivo fica bem maior</small></span><input type="checkbox" id="sBkPhotos" class="switch"></label>
     <button id="sBackup" class="ghost wide">⬇ Exportar backup completo</button>
     <label class="btn ghost wide">⬆ Restaurar backup<input id="sRestore" type="file" hidden></label>
 
     <h3>Sobre</h3>
-    <p class="hint">Trivect ${VERSION} · Fase 1 (gravação, mapas, histórico e GPX)<br>
+    <p class="hint">Trivect ${VERSION} · Fase 2 (rotas, mapas offline, fotos, 360, recordes, segmentos, metas, equipamentos)<br>
     ${isStandalone() ? 'Instalado na Tela de Início ✓' : 'Rodando no navegador: instale na Tela de Início para usar como app.'}<br>
-    Mapas: © OpenStreetMap, OpenTopoMap, Esri.</p>`;
+    Mapas: © OpenStreetMap, OpenTopoMap, Esri · Altitude: Open-Meteo · 360: Pannellum.</p>`;
   $('#sAuto').onchange = (e) => { S.autoPause = e.target.checked; saveSettings(); };
   $('#sVoice').onchange = (e) => { S.voice = e.target.checked; saveSettings(); };
   $('#sAcc').onchange = (e) => { S.maxAcc = +e.target.value; saveSettings(); };
-  $('#sTestVoice').onclick = () => { voice.unlock(); voice.say('Olá! Este é o Trivect. Um quilômetro. Tempo 6 minutos e 10 segundos.'); };
+  $('#sTestVoice').onclick = () => { voice.unlock(); voice.beep(2); setTimeout(() => voice.say('Olá! Este é o Trivect. Um quilômetro. Tempo 6 minutos e 10 segundos.'), 600); };
   $('#sTestGps').onclick = testGps;
-  $('#sBackup').onclick = async () => {
-    const all = await db.getAllActivities();
-    const data = JSON.stringify({ app: 'trivect', version: VERSION, exportedAt: new Date().toISOString(), activities: all });
-    shareFile(data, `trivect-backup-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
-  };
-  $('#sRestore').onchange = async (e) => {
-    const f = e.target.files[0]; if (!f) return;
-    try {
-      const data = JSON.parse(await f.text());
-      if (data.app !== 'trivect' || !Array.isArray(data.activities)) throw new Error('não é um backup do Trivect');
-      for (const a of data.activities) { if (!a.stats) summarize(a); await db.saveActivity(a); }
-      toast(`${data.activities.length} atividade(s) restaurada(s).`);
-    } catch (err) { toast('Erro ao restaurar: ' + err.message, null, 5000); }
-  };
+  $('#sBackup').onclick = () => exportBackup($('#sBkPhotos').checked);
+  $('#sRestore').onchange = async (e) => { const f = e.target.files[0]; if (f) restoreBackup(f); };
+}
+
+const blobToData = (b) => new Promise((res) => { const r = new FileReader(); r.onload = () => res(r.result); r.readAsDataURL(b); });
+const dataToBlob = async (d) => (await fetch(d)).blob();
+
+async function exportBackup(withPhotos) {
+  toast('Preparando backup…', null, 10000);
+  const markers = [];
+  for (const m of await db.all('markers')) {
+    const o = { ...m };
+    if (withPhotos && m.blob) { o.blob = await blobToData(m.blob); o.thumb = m.thumb ? await blobToData(m.thumb) : null; }
+    else { delete o.blob; delete o.thumb; }
+    markers.push(o);
+  }
+  const data = JSON.stringify({ app: 'trivect', version: VERSION, exportedAt: new Date().toISOString(),
+    activities: await db.getAllActivities(), routes: await db.all('routes'), segments: await db.all('segments'), gear: await db.all('gear'),
+    markers, settings: S });
+  $('#toast').hidden = true;
+  shareFile(data, `trivect-backup-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
+}
+
+async function restoreBackup(f) {
+  try {
+    const data = JSON.parse(await f.text());
+    if (data.app !== 'trivect' || !Array.isArray(data.activities)) throw new Error('não é um backup do Trivect');
+    for (const a of data.activities) { if (!a.stats || !a.track) summarize(a); await db.saveActivity(a); }
+    for (const r of data.routes || []) await db.put('routes', r);
+    for (const s of data.segments || []) await db.put('segments', s);
+    for (const g of data.gear || []) await db.put('gear', g);
+    for (const m of data.markers || []) {
+      const o = { ...m };
+      if (typeof o.blob === 'string') o.blob = await dataToBlob(o.blob);
+      if (typeof o.thumb === 'string') o.thumb = await dataToBlob(o.thumb);
+      const cur = await db.get('markers', o.id);
+      if (cur && cur.blob && !o.blob) { o.blob = cur.blob; o.thumb = cur.thumb; }
+      await db.put('markers', o);
+    }
+    toast(`Backup restaurado: ${data.activities.length} atividade(s).`, null, 5000);
+  } catch (err) { toast('Erro ao restaurar: ' + err.message, null, 5000); }
 }
 
 function testGps() {
@@ -676,10 +1407,25 @@ function testGps() {
 // ======================================================================
 // INÍCIO
 // ======================================================================
+// Atividades da Fase 1 ganham melhores marcas e trilha simplificada
+async function migrate() {
+  try {
+    if (await db.kvGet('migr2')) return;
+    const list = await db.listSummaries();
+    for (const s of list) {
+      if (s.track && s.stats && s.stats.best) continue;
+      const a = await db.getActivity(s.id);
+      if (a) { summarize(a); await db.saveActivity(a); }
+    }
+    await db.kvSet('migr2', true);
+  } catch (e) { /* tenta de novo na próxima abertura */ }
+}
+
 async function boot() {
-  renderIdle();
+  await renderIdle();
   recMode();
   db.requestPersist();
+  migrate();
   try {
     const snap = await db.kvGet('current');
     if (snap && snap.points && snap.start) {
@@ -689,10 +1435,10 @@ async function boot() {
         { label: 'Salvar como está', value: 'save' },
         { label: 'Descartar', value: 'discard', cls: 'danger' },
       ]);
-      if (r === 'resume') { voice.unlock(); rec.restore(snap); setupLive(); rec.resume(); }
+      if (r === 'resume') { voice.unlock(); rec.restore(snap); await setupNav(); setupLive(); rec.resume(); }
       else if (r === 'save') {
         rec.restore(snap); const act = rec.finish();
-        if (act.points.length >= 2) { act.name = defaultName(act.type, act.start); summarize(act); await db.saveActivity(act); openDetail(act.id); }
+        if (act.points.length >= 2) { await saveNewActivity(act); openDetail(act.id); }
         afterRecording();
       } else { await db.kvDel('current'); }
     }

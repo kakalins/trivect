@@ -14,6 +14,7 @@
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <link rel="icon" type="image/png" href="icons/icon-192.png">
   <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="vendor/pannellum/pannellum.css">
   <link rel="stylesheet" href="css/app.css">
 </head>
 <body>
@@ -30,12 +31,17 @@
     </section>
     <section id="view-list" class="view" hidden></section>
     <section id="view-detail" class="view" hidden></section>
+    <section id="view-progress" class="view" hidden></section>
+    <section id="view-map" class="view" hidden></section>
+    <section id="view-route" class="view" hidden></section>
     <section id="view-settings" class="view" hidden></section>
   </main>
 
   <nav id="tabbar">
     <button data-tab="record" class="active"><span>⏺</span>Gravar</button>
     <button data-tab="list"><span>📋</span>Atividades</button>
+    <button data-tab="progress"><span>🏆</span>Progresso</button>
+    <button data-tab="map"><span>🗺️</span>Mapa</button>
     <button data-tab="settings"><span>⚙️</span>Ajustes</button>
   </nav>
 
@@ -48,11 +54,14 @@
     <button id="pkExit">Segure para sair</button>
   </div>
 
+  <div id="full" hidden></div>
   <div id="modal" hidden></div>
   <div id="toast" hidden></div>
 
   <noscript>O Trivect precisa de JavaScript ativado.</noscript>
   <script src="vendor/leaflet/leaflet.js"></script>
+  <script src="vendor/exifr/exifr.js"></script>
+  <script src="vendor/pannellum/pannellum.js"></script>
   <script type="module" src="js/app.js"></script>
 </body>
 </html>

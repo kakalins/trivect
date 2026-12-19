@@ -2,7 +2,21 @@
 
 PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem rede social, sem conta, sem servidor: todos os dados ficam no iPhone.
 
-## Fase 1 (esta versão, 0.1.0)
+## Fase 2 (esta versão, 0.2.0)
+
+- **Rotas:** importar GPX (por exemplo, do Wikiloc), planejar tocando no mapa (com altitude do terreno), salvar uma atividade como rota, inverter e exportar
+- **Seguir rota:** linha azul no mapa, distância que falta, aviso por voz e bipe ao sair da rota (40 m a pé, 100 m na água) e ao voltar para ela
+- **Voltar ao início:** refaz o caminho já percorrido ao contrário (linha roxa)
+- **Mapa offline:** baixa o mapa ao longo de uma rota (zoom 12 a 16, com limite de tamanho)
+- **Pontos durante a gravação:** mirante, água, bifurcação, perigo, acampamento, ancoragem etc., com nota e foto
+- **Fotos no mapa:** local pelo GPS da foto, senão pelo horário em que você passou ali na trilha, senão você marca no mapa
+- **Fotos 360:** imagens equirretangulares (proporção 2:1) abrem num visualizador que gira com o dedo ou com o giroscópio
+- **Aba Progresso:** metas semanais e mensais, recordes pessoais (melhor 1 km, 5 km, 10 km, meia e maratona; maior subida, distância e tempo; velocidade máxima na água), segmentos pessoais e equipamentos com km acumulado e aviso de troca
+- **Aba Mapa:** todas as suas trilhas sobrepostas (mapa de calor), fotos, pontos e rotas
+- **Corrigir altitude** de uma atividade pelo modelo de terreno (Open-Meteo)
+- Backup completo agora inclui rotas, segmentos, equipamentos, pontos e, opcionalmente, as fotos
+
+## Fase 1 (0.1.0)
 
 - Gravação com o GPS do iPhone: caminhada, corrida, treino intervalado, trilha, vela (barco pequeno e oceano), caiaque, canoa havaiana, remo, barco a motor e jet ski
 - Espera um sinal de GPS bom antes de começar (ou "Começar agora")
@@ -22,7 +36,7 @@ PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem r
 
 ## Como publicar (GitHub Pages)
 
-1. No repositório `trivect`, clique em **Add file → Upload files**.
+1. No repositório `trivect`, clique em **Add file → Upload files**. Ao atualizar, envie os arquivos por cima: o GitHub substitui os que têm o mesmo nome.
 2. Arraste **o conteúdo** desta pasta (index.html, sw.js, as pastas css, js, icons e vendor etc.), não a pasta em si. `index.html` precisa ficar na raiz do repositório.
 3. Clique em **Commit changes**.
 4. Vá em **Settings → Pages**. Em *Build and deployment*, escolha **Deploy from a branch**, branch **main**, pasta **/(root)** e clique em **Save**.
@@ -47,7 +61,7 @@ Ao subir uma versão nova, altere `VERSION` no `sw.js`. O app avisa "Nova versã
 
 ## Próximas fases
 
-2. Navegação e análise: seguir rota com alerta de desvio, planejar rota, mapas offline por área, waypoints, recordes, segmentos pessoais, metas, mapa de calor, equipamentos, fotos no mapa (EXIF, horário ou ponto marcado) e fotos 360 equirretangulares
+2. ~~Navegação e análise~~ (pronta)
 3. Biometria e detecção: ponte Apple Saúde (Atalho), FC por atividade, painel diário, detecção ao vivo de caminhada, corrida e intervalado, divisão da atividade em partes. **Item 58:** pergunta por voz com resposta por voz (fone Bluetooth); sem fone, um bipe chama a atenção, a tela mostra a pergunta em texto, um botão "Ouvir" lê a pergunta e você responde falando
 4. Água: cambadas e jibes, vento real, VMG, previsão marinha, OpenSeaMap, homem ao mar, cadência de remada e ritmo /500 m, replay
 5. Vídeo 3D para o Instagram (MP4 9:16, 1:1, 16:9)
