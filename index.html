@@ -1,0 +1,58 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1618">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="Trivect">
+  <meta name="description" content="Trivect: caminhada, corrida, trilha e esportes náuticos com GPS.">
+  <title>Trivect</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
+  <link rel="icon" type="image/png" href="icons/icon-192.png">
+  <link rel="stylesheet" href="vendor/leaflet/leaflet.css">
+  <link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+  <header id="topbar">
+    <button id="btnBack" class="icon-btn" hidden aria-label="Voltar">‹</button>
+    <h1 id="title">Trivect</h1>
+  </header>
+
+  <main>
+    <section id="view-record" class="view">
+      <div id="rec-idle"></div>
+      <div id="rec-acq" hidden></div>
+      <div id="rec-live" hidden></div>
+    </section>
+    <section id="view-list" class="view" hidden></section>
+    <section id="view-detail" class="view" hidden></section>
+    <section id="view-settings" class="view" hidden></section>
+  </main>
+
+  <nav id="tabbar">
+    <button data-tab="record" class="active"><span>⏺</span>Gravar</button>
+    <button data-tab="list"><span>📋</span>Atividades</button>
+    <button data-tab="settings"><span>⚙️</span>Ajustes</button>
+  </nav>
+
+  <div id="pocket" hidden>
+    <div class="pk-stats">
+      <div id="pkTime">0:00</div>
+      <div id="pkDist">0,00 km</div>
+      <div id="pkState"></div>
+    </div>
+    <button id="pkExit">Segure para sair</button>
+  </div>
+
+  <div id="modal" hidden></div>
+  <div id="toast" hidden></div>
+
+  <noscript>O Trivect precisa de JavaScript ativado.</noscript>
+  <script src="vendor/leaflet/leaflet.js"></script>
+  <script type="module" src="js/app.js"></script>
+</body>
+</html>
