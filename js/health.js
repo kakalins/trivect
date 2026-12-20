@@ -25,10 +25,17 @@ export function parseDate(s) {
   if (!s) return null;
   let t = Date.parse(s);
   if (isFinite(t)) return t;
-  const m = s.match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})[ ,T]+(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  const m = s.match(/(\d{1,2})\/(\d{1,2})\/(\d{2,4})[ ,T]+(?:às )?(\d{1,2}):(\d{2})(?::(\d{2}))?/);
   if (m) {
     const y = +m[3] < 100 ? 2000 + +m[3] : +m[3];
     return new Date(y, +m[2] - 1, +m[1], +m[4], +m[5], +(m[6] || 0)).getTime();
+  }
+  // formato do iPhone em português: "20 de dez. de 2026 09:34" ou "20 de dezembro de 2026 às 09:34:10"
+  const MESES = ['jan', 'fev', 'mar', 'abr', 'mai', 'jun', 'jul', 'ago', 'set', 'out', 'nov', 'dez'];
+  const n = s.toLowerCase().match(/(\d{1,2})\s+de\s+([a-zç]+)\.?\s+de\s+(\d{4})[^\d]*(\d{1,2}):(\d{2})(?::(\d{2}))?/);
+  if (n) {
+    const mi = MESES.indexOf(n[2].slice(0, 3));
+    if (mi >= 0) return new Date(+n[3], mi, +n[1], +n[4], +n[5], +(n[6] || 0)).getTime();
   }
   return null;
 }
