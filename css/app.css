@@ -231,3 +231,38 @@ textarea.text-in { min-height: 64px; resize: vertical; }
 .kind-grid button small { font-size: 10px; }
 .kind-grid button.sel { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent) inset; }
 .splits td.dt { color: var(--muted); font-size: 13px; white-space: nowrap; text-align: right; }
+
+/* ---------- Fase 3 ---------- */
+.muted { color: var(--muted); font-weight: 400; text-transform: none; letter-spacing: 0; }
+.qcard { background: color-mix(in srgb, var(--accent) 18%, var(--card)); border: 2px solid var(--accent); border-radius: 16px; padding: 14px; margin: 8px 0 12px; }
+.q-text { font-size: 17px; margin-bottom: 10px; }
+.q-btns { display: flex; gap: 8px; margin-top: 8px; }
+.q-btns > * { flex: 1; padding: 14px 8px; font-size: 17px; }
+.q-heard { color: var(--muted); font-size: 14px; margin-top: 8px; min-height: 1em; }
+#pocket .qcard { position: absolute; left: 16px; right: 16px; top: calc(40px + var(--safe-t)); background: #1a0f08; color: #ddd; border-color: #ff6b35; z-index: 2; }
+#pocket .qcard button { background: #222; color: #eee; border-color: #444; }
+#pocket .qcard button.primary { background: #ff6b35; color: #fff; }
+.sums.four { grid-template-columns: repeat(4, 1fr); }
+.sums.four b { font-size: 16px; }
+.sparks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 8px; }
+.sparks > div { background: var(--card); border-radius: var(--radius); padding: 8px; }
+.sparks small { color: var(--muted); font-size: 11px; }
+.spark { width: 100%; height: 40px; display: block; margin-top: 4px; }
+.load { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; text-align: center; }
+.load > div { background: var(--card); border-radius: var(--radius); padding: 10px 4px; }
+.load b { display: block; font-size: 20px; }
+.load small { color: var(--muted); font-size: 11px; }
+.zones { display: flex; flex-direction: column; gap: 6px; }
+.zone { display: grid; grid-template-columns: 110px 1fr 58px; align-items: center; gap: 8px; font-size: 13px; }
+.zbar { height: 10px; background: var(--card2); border-radius: 99px; overflow: hidden; display: block; }
+.zbar > span { display: block; height: 100%; border-radius: 99px; }
+.zone b { text-align: right; font-variant-numeric: tabular-nums; }
+.splits tr.rec td { color: var(--muted); font-size: 13px; }
+.part { display: flex; gap: 10px; align-items: center; background: var(--card); border-radius: 12px; padding: 10px; margin-bottom: 8px; }
+.part .dot { width: 14px; height: 14px; border-radius: 50%; flex: none; }
+.part-main { flex: 1; display: flex; flex-direction: column; gap: 4px; }
+.part-main select { max-width: 100%; }
+.part-main small { color: var(--muted); }
+.help ol { padding-left: 20px; } .help li { margin-bottom: 10px; }
+.help code, .help pre { background: var(--card2); border-radius: 6px; padding: 1px 5px; font-size: 13px; }
+.help pre { padding: 8px; white-space: pre-wrap; word-break: break-all; }

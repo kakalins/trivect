@@ -2,7 +2,18 @@
 
 PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem rede social, sem conta, sem servidor: todos os dados ficam no iPhone.
 
-## Fase 2 (esta versão, 0.2.0)
+## Fase 3 (esta versão, 0.3.0)
+
+- **Saúde da Mi Band:** Mi Fitness → Apple Saúde → Atalho “Trivect Saúde” → botão **Colar do Atalho** (aba Progresso). Traz FC, sono, passos, FC de repouso e SpO₂. O passo a passo do Atalho está no próprio app
+- **Painel de saúde:** FC de repouso, sono da última noite, passos e SpO₂, com gráficos de 14 dias
+- **FC nas atividades:** média e máxima, gráfico de FC, tempo em cada zona (FC máx pela idade ou informada) e carga de treino (método de Edwards), com resumo semanal
+- **Identificação ao vivo:** pela velocidade do GPS e pela cadência de passos (acelerômetro), percebe quando você passa a correr, volta a caminhar ou começa um treino intervalado
+- **Pergunta por voz (item 58):** bipe, pergunta falada e resposta por voz (“sim”/“não”); também aparece em texto, com botões **Ouvir** e **Falar**, inclusive no Modo bolso
+- **Revisão no final:** mostra os trechos coloridos no mapa e no gráfico de velocidade e propõe dividir a atividade em partes, mudar o tipo ou manter como foi gravada. Cada parte conta nos recordes do seu tipo
+- **Treino intervalado:** tiros e recuperações viram voltas, com tempo, distância, ritmo e FC de cada uma
+- Botão **Analisar trechos** para revisar atividades antigas
+
+## Fase 2 (0.2.0)
 
 - **Rotas:** importar GPX (por exemplo, do Wikiloc), planejar tocando no mapa (com altitude do terreno), salvar uma atividade como rota, inverter e exportar
 - **Seguir rota:** linha azul no mapa, distância que falta, aviso por voz e bipe ao sair da rota (40 m a pé, 100 m na água) e ao voltar para ela
@@ -62,8 +73,8 @@ Ao subir uma versão nova, altere `VERSION` no `sw.js`. O app avisa "Nova versã
 ## Próximas fases
 
 2. ~~Navegação e análise~~ (pronta)
-3. Biometria e detecção: ponte Apple Saúde (Atalho), FC por atividade, painel diário, detecção ao vivo de caminhada, corrida e intervalado, divisão da atividade em partes. **Item 58:** pergunta por voz com resposta por voz (fone Bluetooth); sem fone, um bipe chama a atenção, a tela mostra a pergunta em texto, um botão "Ouvir" lê a pergunta e você responde falando
-4. Água: cambadas e jibes, vento real, VMG, previsão marinha, OpenSeaMap, homem ao mar, cadência de remada e ritmo /500 m, replay
+3. ~~Biometria e detecção~~ (pronta)
+4. Água: identificação de vela, remo e motor, cambadas e jibes, vento real, VMG, previsão marinha, OpenSeaMap, homem ao mar, cadência de remada e ritmo /500 m, replay
 5. Vídeo 3D para o Instagram (MP4 9:16, 1:1, 16:9)
 
 Mapas © colaboradores do OpenStreetMap, OpenTopoMap (CC-BY-SA), Esri. Leaflet (BSD-2).

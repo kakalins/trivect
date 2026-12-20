@@ -7,14 +7,18 @@ import * as voice from './voice.js';
 import * as P from './photos.js';
 import * as RT from './routes.js';
 import * as A from './analysis.js';
+import * as H from './health.js';
+import * as D from './detect.js';
+import * as AV from './askvoice.js';
 
-const VERSION = '0.2.0';
+const VERSION = '0.3.0';
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 // ---------- Ajustes ----------
 const DEF = { autoPause: true, voice: true, maxAcc: 30, lastType: 'caminhada', baseLayer: 'topo', followRouteId: null,
+  age: null, hrMax: null, detect: true, voiceQ: true,
   goals: { weekFoot: 0, monthFoot: 0, weekWater: 0, monthWater: 0 },
   mapFilter: { foot: true, water: true, markers: true, routes: true } };
 let S = loadSettings();
@@ -28,6 +32,9 @@ function saveSettings() { try { localStorage.setItem('trivect.settings', JSON.st
 
 const isStandalone = () => matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
 const rec = new Recorder(() => S);
+const cadence = new D.Cadence();
+rec.cadSource = cadence;
+let liveDet = null, lastDetT = 0, questionOpen = false;
 
 // ---------- Unidades ----------
 function distText(type, m) {
@@ -61,6 +68,10 @@ function summarize(act) {
   delete st.cum; delete st.mov;
   act.stats = st;
   act.track = A.simplify(act.points, 8);
+  if (act.type === 'intervalado' && st.hasTime && !act.laps) {
+    const iv = D.findIntervals(act.points, D.speeds(act.points));
+    if (iv) act.laps = D.lapsOf(act.points, iv.blocks);
+  }
   return act;
 }
 
@@ -356,6 +367,7 @@ async function renderIdle() {
 
 function startAcquire() {
   voice.unlock();
+  if (typeById(selType).cat === 'foot') cadence.start(); // pede o acelerômetro neste toque
   rec.acquire(selType);
   $('#rec-acq').innerHTML = `
     <div class="acq">
@@ -374,6 +386,7 @@ function startAcquire() {
 async function beginRecording() {
   if (rec.state !== 'acquiring') return;
   rec.begin();
+  liveDet = new D.LiveDetector(rec.type);
   if (S.voice) voice.say(`${typeById(rec.type).label} iniciada`);
   await setupNav();
   setupLive();
@@ -417,7 +430,7 @@ function setupLive() {
       <button id="btnMark" class="ghost">📍 Marcar ponto</button>
       <button id="btnBackHome" class="ghost">↩ Voltar ao início</button>
     </div>
-    <p class="hint center">${t.icon} ${h(t.label)}</p>`;
+    <p class="hint center" id="lvType">${t.icon} ${h(t.label)}</p>`;
   if (liveMap) { liveMap.remove(); liveMap = null; }
   liveMap = makeMap($('#liveMap'));
   liveLine = L.polyline([], { color: '#ff6b35', weight: 5 }).addTo(liveMap);
@@ -522,6 +535,8 @@ function updateLive() {
   $('#lvAlt').textContent = f && f.alt != null ? Math.round(f.alt) : '--';
   $('#lvAcc').textContent = f ? Math.round(f.acc) : '--';
   $('#liveStatus').innerHTML = statusText();
+  const ct = $('#lvType');
+  if (ct) { const t = typeById(currentType()); ct.textContent = `${t.icon} ${t.label}${rec.typeChanges.length ? ' (trecho atual)' : ''}`; }
   const nb = $('#navBar');
   if (nav && navInfo) {
     nb.hidden = false;
@@ -546,8 +561,11 @@ async function finishRecording() {
     if (act.points.length < 2) { toast('Atividade curta demais. Nada foi salvo.'); afterRecording(); return; }
     await saveNewActivity(act);
     afterRecording();
-    openDetail(act.id);
+    cadence.stop();
+    const finalId = await reviewActivity(act);
+    openDetail(finalId || act.id);
   } else if (r === 'discard') {
+    cadence.stop();
     const ok = await ask('Descartar esta gravação? Não dá para desfazer.', [
       { label: 'Descartar', value: true, cls: 'danger' }, { label: 'Cancelar', value: false }]);
     if (ok) {
@@ -562,7 +580,7 @@ async function saveNewActivity(act) {
   act.name = act.name || defaultName(act.type, act.start);
   try {
     const gear = (await db.all('gear')).find((g) => !g.retired && (g.defaultFor || []).includes(act.type));
-    if (gear) act.gearId = gear.id;
+    if (gear && !act.gearId) act.gearId = gear.id;
   } catch (e) { /* ignora */ }
   summarize(act);
   await db.saveActivity(act);
@@ -597,6 +615,7 @@ rec.addEventListener('fix', (e) => {
 });
 rec.addEventListener('point', (e) => {
   const p = e.detail;
+  if (S.detect && liveDet && !questionOpen && p.t - lastDetT > 15000) { lastDetT = p.t; runLiveDetection(); }
   if (!liveLine) return;
   const lls = liveLine.getLatLngs();
   const isMulti = lls.length && Array.isArray(lls[0]);
@@ -644,6 +663,44 @@ rec.addEventListener('error', (e) => {
   }
 });
 
+
+// ---------- Identificação ao vivo + pergunta por voz (itens 57, 58) ----------
+function currentType() { return rec.typeChanges.length ? rec.typeChanges.at(-1).type : rec.type; }
+async function runLiveDetection() {
+  liveDet.type = currentType();
+  const r = liveDet.update(rec.points);
+  if (!r) return;
+  const label = typeById(r.kind).label.toLowerCase();
+  let text, speak;
+  if (r.kind === 'intervalado') {
+    text = `Parece um <b>treino intervalado</b>: ${r.reps} tiros de cerca de ${Math.round(r.meanRep)} s. Registrar como treino intervalado?`;
+    speak = `Parece um treino intervalado, com ${r.reps} tiros de cerca de ${Math.round(r.meanRep)} segundos. Registrar como treino intervalado? Responda sim ou não.`;
+  } else if (r.kind === 'corrida') {
+    text = `Parece que você começou a <b>correr</b> (${speedText('corrida', r.avg).join(' ')}${r.cad ? `, ${Math.round(r.cad)} passos/min` : ''}). Registrar este trecho como corrida?`;
+    speak = 'Parece que você começou a correr. Registrar este trecho como corrida? Responda sim ou não.';
+  } else {
+    text = `Parece que você passou a <b>${h(label)}</b>. Registrar este trecho como ${h(label)}?`;
+    speak = `Parece que você passou a caminhar. Registrar este trecho como ${label}? Responda sim ou não.`;
+  }
+  questionOpen = true;
+  const ans = await AV.askQuestion({ html: text, text: text.replace(/<[^>]+>/g, ''), speak,
+    options: [{ label: 'Sim', value: 'yes' }, { label: 'Não', value: 'no' }] },
+  { voiceOn: S.voiceQ && S.voice, hosts: [$('#rec-live'), $('#pocket')] });
+  questionOpen = false;
+  const now = rec.points.length ? rec.points.at(-1).t : Date.now();
+  if (ans === 'yes') {
+    rec.typeChanges.push({ t: r.since, type: r.kind });
+    liveDet.accept(r.kind);
+    rec.persist();
+    if (S.voice) voice.say(`Certo. Registrando como ${label}.`);
+    toast(`Trecho registrado como ${label}. No final você confere a divisão.`, null, 5000);
+    updateLive();
+  } else if (ans === 'no') {
+    liveDet.decline(r.kind, now);
+    if (S.voice) voice.say('Ok, mantendo.');
+  } else liveDet.decline(r.kind, now); // sem resposta: pergunta de novo só daqui a 10 min (e na revisão final)
+}
+
 // ---------- Modo bolso ----------
 function openPocket() { $('#pocket').hidden = false; rec.lock(); updatePocket(); }
 function updatePocket() {
@@ -670,6 +727,135 @@ function updatePocket() {
   btn.addEventListener('pointercancel', cancel);
   $('#pocket').addEventListener('touchmove', (e) => e.preventDefault(), { passive: false });
 })();
+
+
+// ======================================================================
+// REVISÃO NO FINAL (itens 59, 60, 61): partes, tipo certo e voltas do intervalado
+// ======================================================================
+const PART_COLORS = { caminhada: '#4fc3a1', trilha: '#8bc34a', corrida: '#ff6b35', intervalado: '#e5484d' };
+
+function partsFromChanges(act) {
+  const pts = act.points;
+  const marks = [{ i: 0, type: act.type }];
+  for (const c of act.typeChanges) {
+    let i = pts.findIndex((p) => p.t >= c.t);
+    if (i < 0) continue;
+    if (i <= marks.at(-1).i) marks.at(-1).type = c.type; else marks.push({ i, type: c.type });
+  }
+  const parts = [];
+  marks.forEach((m, k) => {
+    const i1 = k + 1 < marks.length ? marks[k + 1].i - 1 : pts.length - 1;
+    if (parts.length && parts.at(-1).type === m.type) { parts.at(-1).i1 = i1; return; }
+    parts.push({ type: m.type, i0: m.i, i1 });
+  });
+  for (const p of parts) {
+    let d = 0;
+    for (let i = p.i0 + 1; i <= p.i1; i++) if (pts[i].s === pts[i - 1].s) d += G.dist(pts[i - 1], pts[i]);
+    p.dist = d; p.dur = (pts[p.i1].t - pts[p.i0].t) / 1000;
+  }
+  return parts.filter((p) => p.i1 > p.i0);
+}
+
+async function reviewActivity(act, manual = false) {
+  const t = typeById(act.type);
+  if (t.cat !== 'foot' || act.points.length < 30 || act.points[0].t == null) {
+    if (manual) toast('A análise automática é para atividades a pé. A dos barcos vem na Fase 4.', null, 4000);
+    return null;
+  }
+  const an = D.analyzeFoot(act.points, act.type);
+  if (an.intervals && !act.laps) { act.laps = an.intervals.laps; await db.saveActivity(act); }
+  // a análise completa no final é mais precisa; as confirmações ao vivo valem quando ela não acha divisão
+  let parts = an.parts;
+  const changes = act.typeChanges && act.typeChanges.length;
+  if (changes && parts.length <= 1) parts = partsFromChanges(act);
+  const live = !!changes;
+  if (!parts.length || (parts.length === 1 && parts[0].type === act.type)) {
+    if (manual) toast('A atividade parece toda do mesmo tipo. Nada a mudar.');
+    return null;
+  }
+  const cat = 'foot';
+  const st = G.computeStats(act.points);
+  const dom = Object.entries(parts.reduce((m, p) => ((m[p.type] = (m[p.type] || 0) + p.dur), m), {})).sort((a, b) => b[1] - a[1])[0][0];
+  return new Promise((res) => {
+    const rows = () => parts.map((p, k) => {
+      const v = p.dur > 0 ? p.dist / p.dur : 0;
+      const iv = p.type === 'intervalado' ? D.findIntervals(act.points.slice(p.i0, p.i1 + 1), D.speeds(act.points.slice(p.i0, p.i1 + 1))) : null;
+      return `<div class="part"><span class="dot" style="background:${PART_COLORS[p.type] || '#888'}"></span>
+        <div class="part-main"><select data-k="${k}">${['caminhada', 'trilha', 'corrida', 'intervalado'].map((x) => `<option value="${x}" ${x === p.type ? 'selected' : ''}>${typeById(x).icon} ${typeById(x).label}</option>`).join('')}</select>
+        <small>km ${G.num(st.cum[p.i0] / 1000, 1)} → ${G.num(st.cum[p.i1] / 1000, 1)} · ${G.fmtDur(p.dur)} · ${speedText(p.type, v).join(' ')}${iv ? ` · ${iv.reps} tiros de ~${Math.round(iv.meanRep)} s` : ''}</small></div></div>`;
+    }).join('');
+    const f = openFull(`
+      <div class="full-head"><b>Revisão da atividade</b><small>${live ? 'Você confirmou mudanças durante a gravação, e o Trivect refinou os trechos pela velocidade e pela cadência.' : 'Pela velocidade e pela cadência, o Trivect encontrou trechos diferentes.'} Confira e ajuste o tipo de cada parte.</small></div>
+      <div id="rvMap" class="full-map short"></div>
+      <canvas id="rvChart" class="chart" style="margin:8px 14px;width:auto"></canvas>
+      <div class="scroll-pad" id="rvParts">${rows()}</div>
+      <div class="full-foot wrap">
+        <button id="rvSplit" class="primary">✂ Dividir em ${parts.length} atividades</button>
+        <button id="rvAll" class="ghost">Tudo como ${h(typeById(dom).label.toLowerCase())}</button>
+        <button id="rvKeep" class="ghost">Manter como gravei</button>
+      </div>`);
+    const m = makeMap($('#rvMap'));
+    const lines = L.featureGroup().addTo(m);
+    const draw = () => {
+      lines.clearLayers();
+      parts.forEach((p) => L.polyline(act.points.slice(p.i0, p.i1 + 1).map(ll), { color: PART_COLORS[p.type] || '#888', weight: 6 }).addTo(lines));
+      const xs = st.cum.map((x) => x / 1000);
+      const ys = D.speeds(act.points).map((v) => v * 3.6);
+      drawChart($('#rvChart'), xs, ys, '#ff6b35', 'km/h', 'km');
+    };
+    draw();
+    setTimeout(() => { m.invalidateSize(); m.fitBounds(lines.getBounds(), { padding: [20, 20] }); }, 50);
+    $$('#rvParts select').forEach((sel) => (sel.onchange = () => {
+      parts[+sel.dataset.k].type = sel.value;
+      // junta partes vizinhas que ficaram do mesmo tipo
+      for (let k = parts.length - 1; k > 0; k--) if (parts[k].type === parts[k - 1].type) { parts[k - 1].i1 = parts[k].i1; parts[k - 1].dist += parts[k].dist; parts[k - 1].dur += parts[k].dur; parts.splice(k, 1); }
+      $('#rvParts').innerHTML = rows();
+      $('#rvSplit').textContent = parts.length > 1 ? `✂ Dividir em ${parts.length} atividades` : `Salvar como ${typeById(parts[0].type).label.toLowerCase()}`;
+      $$('#rvParts select').forEach((x) => (x.onchange = sel.onchange));
+      draw();
+    }));
+    const close = (v) => { m.remove(); f.close(); res(v); };
+    $('#rvKeep').onclick = () => close(null);
+    $('#rvAll').onclick = async () => { act.type = dom; act.typeChanges = []; summarize(act); await db.saveActivity(act); toast(`Atividade salva como ${typeById(dom).label.toLowerCase()}.`); close(act.id); };
+    $('#rvSplit').onclick = async () => {
+      if (parts.length === 1) { act.type = parts[0].type; summarize(act); await db.saveActivity(act); close(act.id); return; }
+      const id = await splitActivity(act, parts);
+      toast(`Atividade dividida em ${parts.length} partes. Cada uma conta nos recordes do seu tipo.`, null, 5000);
+      close(id);
+    };
+  });
+}
+
+async function splitActivity(act, parts) {
+  const markers = await db.markersOf(act.id);
+  const ids = [];
+  for (let k = 0; k < parts.length; k++) {
+    const pt = parts[k];
+    const pts = act.points.slice(pt.i0, pt.i1 + 1).map((p) => ({ ...p }));
+    const a2 = { id: k === 0 ? act.id : `${act.id}-${k + 1}`, type: pt.type, name: `${typeById(pt.type).label} (parte ${k + 1} de ${parts.length})`,
+      start: pts[0].t, end: pts.at(-1).t, points: pts, gaps: (act.gaps || []).filter((g) => g.t >= pts[0].t && g.t <= pts.at(-1).t),
+      source: act.source, createdAt: Date.now(), gearId: act.gearId || null, splitFrom: act.id, part: k + 1, parts: parts.length };
+    await saveNewActivity(a2);
+    ids.push(a2.id);
+  }
+  for (const m of markers) {
+    const k = parts.findIndex((pt) => m.t >= act.points[pt.i0].t && m.t <= act.points[pt.i1].t + 1000);
+    if (k > 0) { m.actId = ids[k]; await db.put('markers', m); }
+  }
+  await refreshHr(ids);
+  return ids[0];
+}
+
+// Guarda o resumo de FC nas atividades (para recordes e carga de treino)
+async function refreshHr(ids) {
+  for (const id of ids) {
+    const a = await db.getActivity(id);
+    if (!a) continue;
+    const { stats } = await H.hrForActivity(a, S);
+    const hr = stats ? { avg: stats.avg, max: stats.max, load: stats.load } : null;
+    if (JSON.stringify(hr) !== JSON.stringify(a.hr || null)) { a.hr = hr; await db.saveActivity(a); }
+  }
+}
 
 // ======================================================================
 // ATIVIDADES
@@ -747,7 +933,7 @@ async function importGPX(files) {
 // ======================================================================
 // DETALHE DA ATIVIDADE
 // ======================================================================
-let detailMap = null, detailAct = null, detailMarkers = [], chartMode = 'alt';
+let detailMap = null, detailAct = null, detailMarkers = [], detailHr = null, chartMode = 'alt';
 
 async function openDetail(id, back) {
   const a = await db.getActivity(id);
@@ -761,6 +947,12 @@ async function openDetail(id, back) {
 async function renderDetail() {
   const a = detailAct, t = typeById(a.type), s = a.stats || {};
   try { detailMarkers = await db.markersOf(a.id); } catch (e) { detailMarkers = []; }
+  try { detailHr = await H.hrForActivity(a, S); } catch (e) { detailHr = { samples: [], stats: null }; }
+  const hs = detailHr.stats;
+  if (s.hasTime) {
+    const hrSum = hs ? { avg: hs.avg, max: hs.max, load: hs.load } : null;
+    if (JSON.stringify(hrSum) !== JSON.stringify(a.hr || null)) { a.hr = hrSum; db.saveActivity(a); }
+  }
   let gear = [], segs = [];
   try { gear = (await db.all('gear')).filter((g) => !g.retired || g.id === a.gearId); segs = await db.all('segments'); } catch (e) { /* ignora */ }
   const [d, du] = distText(a.type, s.dist);
@@ -777,6 +969,19 @@ async function renderDetail() {
     cells.push(stat('Subida', `${Math.round(s.gain)} m`), stat('Descida', `${Math.round(s.loss)} m`));
     if (s.maxAlt != null) cells.push(stat('Altitude', `${Math.round(s.minAlt)}–${Math.round(s.maxAlt)} m${a.altCorrected ? ' <small>(terreno)</small>' : ''}`));
   }
+  if (hs) cells.push(stat('FC média / máx', `${hs.avg} / ${hs.max} bpm`), stat('Carga de treino', `${hs.load}`));
+  const maxHr = H.hrMaxFrom(S);
+  const zoneTotal = hs ? hs.zoneSec.slice(1).reduce((x, v) => x + v, 0) : 0;
+  const zonesHtml = hs && zoneTotal > 0 ? `<h3>Zonas de frequência cardíaca <small class="muted">(FC máx ${maxHr})</small></h3>
+    <div class="zones">${H.ZONES.map((Z) => { const sec = hs.zoneSec[Z.n]; const pct = (sec / zoneTotal) * 100;
+      return `<div class="zone"><span>${Z.label}</span><span class="zbar"><span style="width:${pct}%;background:${Z.color}"></span></span><b>${G.fmtDur(sec)}</b></div>`; }).join('')}</div>` : '';
+  const hrHint = !hs && s.hasTime ? '<p class="hint">❤️ Sem dados de frequência cardíaca para este horário. Sincronize a Mi Band e rode o Atalho “Trivect Saúde” (aba Progresso).</p>' : '';
+  const laps = a.laps || [];
+  const lapHr = (l) => { if (!detailHr.samples.length) return ''; const v = detailHr.samples.filter((x) => x.t >= l.t0 && x.t <= l.t1).map((x) => x.v); return v.length ? Math.round(v.reduce((q, w) => q + w, 0) / v.length) : ''; };
+  let tiro = 0;
+  const lapsHtml = laps.length ? `<h3>Voltas do intervalado (${laps.filter((l) => l.kind === 'tiro').length} tiros)</h3>
+    <table class="splits"><thead><tr><th></th><th>Tempo</th><th>Dist.</th><th>${t.speed === 'pace' ? 'Ritmo' : 'Vel.'}</th>${detailHr.samples.length ? '<th>FC</th>' : ''}</tr></thead><tbody>${
+      laps.map((l) => `<tr class="${l.kind}"><td>${l.kind === 'tiro' ? `🔥 Tiro ${++tiro}` : '· recuperação'}</td><td>${G.fmtDur(l.dur)}</td><td>${Math.round(l.dist)} m</td><td>${speedText(a.type, l.spd).join(' ')}</td>${detailHr.samples.length ? `<td>${lapHr(l)}</td>` : ''}</tr>`).join('')}</tbody></table>` : '';
   const totalGap = (a.gaps || []).reduce((x, g) => x + g.dur, 0);
   const splitsRows = (s.splits || []).map((sp, i) => {
     const len = (sp.partial ? sp.d - i * splitLenFor(a.type) : splitLenFor(a.type));
@@ -813,15 +1018,18 @@ async function renderDetail() {
       <div class="seg-ctl">
         <button data-m="alt" class="${chartMode === 'alt' ? 'on' : ''}">Altitude</button>
         <button data-m="spd" class="${chartMode === 'spd' ? 'on' : ''}" ${s.hasTime ? '' : 'disabled'}>Velocidade</button>
+        ${detailHr.samples.length ? `<button data-m="hr" class="${chartMode === 'hr' ? 'on' : ''}">FC</button>` : ''}
       </div>
     </div>
     <canvas id="chart" class="chart"></canvas>
+    ${hrHint}${zonesHtml}${lapsHtml}
     ${bestRows ? `<h3>Melhores marcas nesta atividade</h3><table class="splits"><tbody>${bestRows}</tbody></table>` : ''}
     ${segHtml}
     ${splitsRows ? `<h3>Parciais (${t.dist === 'mn' ? 'milha náutica' : 'km'})</h3>
       <table class="splits"><thead><tr><th>${t.dist === 'mn' ? 'mn' : 'km'}</th><th>Tempo</th><th>${t.speed === 'pace' ? 'Ritmo' : 'Velocidade'}</th></tr></thead><tbody>${splitsRows}</tbody></table>` : ''}
     <h3>Ações</h3>
     <div class="row-btns">
+      <button id="dAnalyze" class="ghost" ${s.hasTime && t.cat === 'foot' ? '' : 'disabled'}>🔍 Analisar trechos</button>
       <button id="dAlt" class="ghost">⛰ Corrigir altitude</button>
       <button id="dRoute" class="ghost">🧭 Salvar como rota</button>
       <button id="dSeg" class="ghost" ${s.hasTime ? '' : 'disabled'}>⏱ Criar segmento</button>
@@ -855,6 +1063,7 @@ async function renderDetail() {
     toast('Rota salva. Ela aparece na aba Mapa e na tela Gravar.');
   };
   $('#dSeg').onclick = () => createSegment(a);
+  $('#dAnalyze').onclick = async () => { const id = await reviewActivity(a, true); if (id) openDetail(id); };
   $('#dDel').onclick = async () => {
     const extra = detailMarkers.length ? ` As ${detailMarkers.length} fotos/pontos desta atividade também serão excluídos.` : '';
     const ok = await ask(`Excluir “${h(a.name)}”?${extra} Não dá para desfazer.`, [{ label: 'Excluir', value: true, cls: 'danger' }, { label: 'Cancelar', value: false }]);
@@ -889,6 +1098,19 @@ function drawDetailChart() {
   const st = G.computeStats(a.points, splitLenFor(a.type));
   const xs = st.cum.map((m) => (typeById(a.type).dist === 'mn' ? m / 1852 : m / 1000));
   let ys, color, unit;
+  if (chartMode === 'hr' && detailHr && detailHr.samples.length) {
+    // posiciona cada medição de FC na distância percorrida naquele instante
+    const hx = [], hy = [];
+    const pts = a.points;
+    for (const smp of detailHr.samples.slice().sort((p, q) => p.t - q.t)) {
+      if (smp.t < pts[0].t || smp.t > pts.at(-1).t) continue;
+      let lo = 0, hi = pts.length - 1;
+      while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (pts[mid].t <= smp.t) lo = mid; else hi = mid; }
+      hx.push(xs[lo]); hy.push(smp.v);
+    }
+    drawChart(cv, hx.length > 1 ? hx : [0, 1], hx.length > 1 ? hy : [null, null], '#e5484d', 'bpm', typeById(a.type).dist);
+    return;
+  }
   if (chartMode === 'alt') { ys = G.smoothAlt(a.points); color = '#4fc3a1'; unit = 'm'; }
   else { ys = G.speedSeries(a.points).map((v) => (v == null ? null : speedUnitValue(a.type, v))); color = '#ff6b35'; unit = speedUnitLabel(a.type); }
   drawChart(cv, xs, ys, color, unit, typeById(a.type).dist);
@@ -1047,7 +1269,9 @@ async function renderProgress() {
   const gear = await db.all('gear');
   const gearKm = (gr) => (gr.baseKm || 0) * 1000 + list.filter((a) => a.gearId === gr.id).reduce((x, a) => x + (a.stats?.dist || 0), 0);
 
+  const healthHtml = await healthSection(list);
   el.innerHTML = `
+    ${healthHtml}
     <h3>Metas</h3>${goalsHtml}<button id="pgGoals" class="ghost wide">🎯 Definir metas</button>
     <h3>Recordes pessoais</h3>${recHtml || '<p class="hint">Grave atividades para ver seus recordes.</p>'}
     <h3>Segmentos</h3>
@@ -1067,6 +1291,111 @@ async function renderProgress() {
   $$('.gear-item', el).forEach((b) => (b.onclick = () => editGear(gear.find((x) => x.id === b.dataset.g))));
   $('#pgGear').onclick = () => editGear(null);
   $('#pgGoals').onclick = editGoals;
+  bindHealth();
+}
+
+// ---------- Saúde ----------
+function bars(vals, color, fmt) {
+  const max = Math.max(1, ...vals.map((v) => v || 0));
+  const w = 100 / vals.length;
+  return `<svg viewBox="0 0 100 32" preserveAspectRatio="none" class="spark">${vals.map((v, i) => v == null ? ''
+    : `<rect x="${i * w + w * 0.15}" y="${32 - (v / max) * 30}" width="${w * 0.7}" height="${(v / max) * 30}" rx="1" fill="${color}" opacity="${i === vals.length - 1 ? 1 : 0.6}"><title>${fmt(v)}</title></rect>`).join('')}</svg>`;
+}
+const fmtSleep = (m) => (m == null ? '—' : `${Math.floor(m / 60)}h${String(Math.round(m % 60)).padStart(2, '0')}`);
+
+async function healthSection(list) {
+  let days = [];
+  try { days = await H.daily(14); } catch (e) { /* sem dados */ }
+  const has = days.some((d) => d.hrN || d.sleepMin || d.steps);
+  const today = days.at(-1) || {}, yest = days.at(-2) || {};
+  const pick = (k) => (today[k] != null ? today[k] : yest[k]);
+  const card = (label, val, sub) => `<div class="sum"><small>${label}</small><b>${val}</b><small>${sub || ''}</small></div>`;
+  // carga de treino das últimas 4 semanas
+  const wk0 = startOfWeek(new Date());
+  const weeks = [3, 2, 1, 0].map((k) => {
+    const a = wk0 - k * 7 * 86400e3, b = a + 7 * 86400e3;
+    return list.filter((x) => x.start >= a && x.start < b && x.hr).reduce((q, x) => q + (x.hr.load || 0), 0);
+  });
+  const lastSync = await db.kvGet('healthSync');
+  return `<h3>Saúde · Mi Band</h3>
+    ${has ? `<div class="sums four">
+      ${card('FC repouso', pick('rhr') != null ? `${pick('rhr')} bpm` : '—', '')}
+      ${card('Sono', fmtSleep(pick('sleepMin')), 'última noite')}
+      ${card('Passos', today.steps != null ? today.steps.toLocaleString('pt-BR') : '—', 'hoje')}
+      ${card('SpO₂', pick('spo2') != null ? `${pick('spo2')}%` : '—', '')}
+    </div>
+    <div class="sparks">
+      <div><small>Sono · 14 dias</small>${bars(days.map((d) => d.sleepMin), '#a66bff', fmtSleep)}</div>
+      <div><small>Passos · 14 dias</small>${bars(days.map((d) => d.steps), '#4fc3a1', (v) => v.toLocaleString('pt-BR'))}</div>
+      <div><small>FC repouso · 14 dias</small>${bars(days.map((d) => d.rhr), '#e5484d', (v) => v + ' bpm')}</div>
+    </div>` : '<p class="hint">Ainda não há dados da Mi Band. Crie o Atalho “Trivect Saúde” uma vez (botão abaixo) e depois é só rodá-lo e tocar em Colar.</p>'}
+    <div class="row-btns">
+      <button id="hPaste" class="primary">📋 Colar do Atalho</button>
+      <label class="btn ghost">⬆ Arquivo<input id="hFile" type="file" hidden></label>
+    </div>
+    <button id="hHelp" class="ghost wide">❓ Como criar o Atalho “Trivect Saúde”</button>
+    ${lastSync ? `<p class="hint">Última importação: ${G.fmtDate(lastSync)} às ${G.fmtTime(lastSync)}</p>` : ''}
+    <h3>Carga de treino semanal</h3>
+    ${weeks.some((w) => w) ? `<div class="load">${weeks.map((w, i) => `<div><b>${w}</b><small>${i === 3 ? 'esta semana' : i === 2 ? 'semana passada' : `há ${3 - i} semanas`}</small></div>`).join('')}</div>
+      <p class="hint">Minutos em cada zona de FC × número da zona (método de Edwards). Subir mais de 30% de uma semana para outra aumenta o risco de lesão.</p>`
+      : '<p class="hint">Aparece quando houver atividades com dados de FC.</p>'}`;
+}
+
+function bindHealth() {
+  $('#hPaste').onclick = async () => {
+    let text = null;
+    try { text = await navigator.clipboard.readText(); } catch (e) { /* sem permissão */ }
+    if (!text || !/;|\|/.test(text)) {
+      text = await ask('<b>Cole aqui os dados copiados pelo Atalho</b>', [
+        { label: 'Importar', cls: 'primary', value: (m) => $('#hText', m).value }, { label: 'Cancelar', value: null }],
+      '<textarea id="hText" class="text-in" rows="6" placeholder="FC;2026-12-19T08:00:00-03:00;72"></textarea>');
+    }
+    if (text) importHealthText(text);
+  };
+  $('#hFile').onchange = async (e) => { const f = e.target.files[0]; if (f) importHealthText(await f.text()); };
+  $('#hHelp').onclick = shortcutHelp;
+}
+
+async function importHealthText(text) {
+  const { samples, bad } = H.parseText(text);
+  if (!samples.length) { toast('Não encontrei dados válidos. Veja o formato em “Como criar o Atalho”.', null, 5000); return; }
+  const r = await H.importSamples(samples);
+  await db.kvSet('healthSync', Date.now());
+  const counts = samples.reduce((m, x) => ((m[x.type] = (m[x.type] || 0) + 1), m), {});
+  const names = { hr: 'FC', rhr: 'FC repouso', sleep: 'sono', steps: 'passos', spo2: 'SpO₂', kcal: 'calorias', weight: 'peso' };
+  toast(`Importado: ${Object.entries(counts).map(([k, v]) => `${v} de ${names[k]}`).join(', ')}${bad ? ` (${bad} linha(s) ignorada(s))` : ''}.`, null, 6000);
+  // atualiza a FC das atividades desse período
+  const list = await db.listSummaries();
+  await refreshHr(list.filter((a) => (a.end || a.start) >= r.t0 - 60e3 && a.start <= r.t1 + 60e3).map((a) => a.id));
+  if (currentTab === 'progress') renderProgress();
+}
+
+function shortcutHelp() {
+  const f = openFull(`
+    <div class="full-head"><b>Atalho “Trivect Saúde”</b><small>Você cria uma vez; depois leva 10 segundos para sincronizar.</small></div>
+    <div class="scroll-pad help">
+      <p><b>Antes:</b> no Mi Fitness, vá em <b>Perfil → Dados de terceiros → Saúde</b> e ligue Frequência cardíaca, Sono e Passos.</p>
+      <ol>
+        <li>Abra o app <b>Atalhos</b>, toque em <b>+</b> e dê o nome <b>Trivect Saúde</b>.</li>
+        <li>Adicione a ação <b>Encontrar Amostras de Saúde</b>. Tipo: <b>Frequência Cardíaca</b>. Adicione o filtro <b>Data de Início</b> · <b>está nos últimos</b> · <b>2 dias</b>. Ordenar por <b>Data de Início</b>. Limite desligado.</li>
+        <li>Adicione <b>Repetir com Cada</b> (com as Amostras de Saúde). Dentro dela, adicione <b>Texto</b> e monte:<br>
+          <code>FC;</code> + variável <b>Item Repetido</b> (toque nela → <b>Data de Início</b> → formato <b>ISO 8601</b>, com hora) + <code>;</code> + <b>Item Repetido → Valor</b></li>
+        <li>Ainda dentro da repetição, adicione <b>Adicionar à Variável</b> com o nome <b>Dados</b>.</li>
+        <li>Repita os passos 2 a 4 para:<br>
+          <b>Análise do Sono</b> (últimos 2 dias): <code>SONO;</code>Data de Início<code>;</code>Data de Término<code>;</code>Valor<br>
+          <b>Passos</b> (último 1 dia): <code>PASSOS;</code>Data de Início<code>;</code>Data de Término<code>;</code>Valor<code>;</code>Fonte<br>
+          Opcionais: <b>Frequência Cardíaca em Repouso</b> → <code>FCR;</code>Data de Início<code>;</code>Valor · <b>Saturação de Oxigênio</b> → <code>SPO2;</code>Data de Início<code>;</code>Valor</li>
+        <li>No final (fora das repetições): <b>Copiar para Área de Transferência</b> → <b>Dados</b>.</li>
+      </ol>
+      <p><b>Para usar:</b> abra o Mi Fitness para a band sincronizar, rode o atalho, abra o Trivect → Progresso → <b>Colar do Atalho</b>. Na primeira vez, o iPhone pede para permitir o acesso ao Saúde e para colar.</p>
+      <p><b>Cada linha deve ficar assim:</b></p>
+      <pre>FC;2026-12-19T07:42:10-03:00;96
+SONO;2026-12-18T23:10:00-03:00;2026-12-19T06:40:00-03:00;Dormindo
+PASSOS;2026-12-19T08:00:00-03:00;2026-12-19T09:00:00-03:00;1532;Mi Fitness</pre>
+      <p class="hint">Dica: na primeira vez, troque “2 dias” por “30 dias” para trazer o histórico. Pode demorar um pouco; não tem problema rodar de novo, o Trivect ignora repetidos.</p>
+    </div>
+    <div class="full-foot"><button id="hhClose" class="primary">Entendi</button></div>`);
+  $('#hhClose').onclick = f.close;
 }
 
 async function editGoals() {
@@ -1310,6 +1639,17 @@ async function renderSettings() {
     <label class="row"><span>Avisos por voz<small>A cada km/milha e ao sair da rota</small></span><input type="checkbox" id="sVoice" class="switch" ${S.voice ? 'checked' : ''}></label>
     <label class="row"><span>Precisão mínima do GPS<small>Pontos piores que isso são ignorados</small></span>
       <select id="sAcc">${[15, 20, 30, 50].map((v) => `<option value="${v}" ${S.maxAcc === v ? 'selected' : ''}>${v} m</option>`).join('')}</select></label>
+    <h3>Identificação automática</h3>
+    <label class="row"><span>Identificar a atividade<small>Caminhada, corrida e intervalado, ao vivo e no final</small></span><input type="checkbox" id="sDetect" class="switch" ${S.detect ? 'checked' : ''}></label>
+    <label class="row"><span>Perguntar por voz<small>Bipe, pergunta falada e resposta por voz. Desligado: só bipe e cartão na tela</small></span><input type="checkbox" id="sVoiceQ" class="switch" ${S.voiceQ ? 'checked' : ''}></label>
+    <button id="sTestQ" class="ghost wide">🎤 Testar pergunta por voz</button>
+    <div id="sQHost"></div>
+
+    <h3>Perfil (para zonas de FC)</h3>
+    <label class="row"><span>Idade</span><input id="sAge" type="number" inputmode="numeric" class="num-in" value="${S.age || ''}"></label>
+    <label class="row"><span>FC máxima<small>Vazio: estimada pela idade (${H.hrMaxFrom({ age: S.age })} bpm)</small></span><input id="sHrMax" type="number" inputmode="numeric" class="num-in" value="${S.hrMax || ''}"></label>
+
+    <h3>Testes</h3>
     <button id="sTestGps" class="ghost wide">📡 Testar GPS e tela acesa</button>
     <button id="sTestVoice" class="ghost wide">🔊 Testar voz e bipe</button>
 
@@ -1320,7 +1660,7 @@ async function renderSettings() {
     <label class="btn ghost wide">⬆ Restaurar backup<input id="sRestore" type="file" hidden></label>
 
     <h3>Sobre</h3>
-    <p class="hint">Trivect ${VERSION} · Fase 2 (rotas, mapas offline, fotos, 360, recordes, segmentos, metas, equipamentos)<br>
+    <p class="hint">Trivect ${VERSION} · Fase 3 (saúde da Mi Band, identificação automática, perguntas por voz)<br>
     ${isStandalone() ? 'Instalado na Tela de Início ✓' : 'Rodando no navegador: instale na Tela de Início para usar como app.'}<br>
     Mapas: © OpenStreetMap, OpenTopoMap, Esri · Altitude: Open-Meteo · 360: Pannellum.</p>`;
   $('#sAuto').onchange = (e) => { S.autoPause = e.target.checked; saveSettings(); };
@@ -1328,6 +1668,16 @@ async function renderSettings() {
   $('#sAcc').onchange = (e) => { S.maxAcc = +e.target.value; saveSettings(); };
   $('#sTestVoice').onclick = () => { voice.unlock(); voice.beep(2); setTimeout(() => voice.say('Olá! Este é o Trivect. Um quilômetro. Tempo 6 minutos e 10 segundos.'), 600); };
   $('#sTestGps').onclick = testGps;
+  $('#sDetect').onchange = (e) => { S.detect = e.target.checked; saveSettings(); };
+  $('#sVoiceQ').onchange = (e) => { S.voiceQ = e.target.checked; saveSettings(); };
+  $('#sAge').onchange = (e) => { S.age = +e.target.value || null; saveSettings(); renderSettings(); };
+  $('#sHrMax').onchange = (e) => { S.hrMax = +e.target.value || null; saveSettings(); };
+  $('#sTestQ').onclick = async () => {
+    voice.unlock();
+    const ans = await AV.askQuestion({ text: 'Teste: você está gostando do Trivect?', speak: 'Teste do Trivect. Você está me ouvindo? Responda sim ou não.',
+      options: [{ label: 'Sim', value: 'yes' }, { label: 'Não', value: 'no' }], timeoutMs: 60e3 }, { voiceOn: true, hosts: [$('#sQHost')] });
+    toast(ans === 'yes' ? 'Resposta: sim ✓' : ans === 'no' ? 'Resposta: não ✓' : 'Sem resposta.');
+  };
   $('#sBackup').onclick = () => exportBackup($('#sBkPhotos').checked);
   $('#sRestore').onchange = async (e) => { const f = e.target.files[0]; if (f) restoreBackup(f); };
 }

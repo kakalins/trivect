@@ -22,7 +22,7 @@ class KF {
 }
 
 const SNAP_KEYS = ['state', 'type', 'points', 'seg', 'start', 'activeMs', 'dist', 'gain', 'gaps',
-  'nextSplit', 'lastSplitActive', 'altRef', 'altEma'];
+  'nextSplit', 'lastSplitActive', 'altRef', 'altEma', 'typeChanges'];
 
 export class Recorder extends EventTarget {
   constructor(getSettings) {
@@ -56,6 +56,7 @@ export class Recorder extends EventTarget {
     this.kf = null;
     this.curSpeed = 0;
     this.weak = false;
+    this.typeChanges = []; // mudanças de tipo confirmadas durante a gravação [{t, type}]
   }
 
   get cfg() {
@@ -186,6 +187,7 @@ export class Recorder extends EventTarget {
       points: this.points,
       gaps: this.gaps,
       activeMs: this.activeMs,
+      typeChanges: this.typeChanges,
       source: 'gps',
       createdAt: Date.now(),
     };
@@ -258,6 +260,8 @@ export class Recorder extends EventTarget {
       spd: fix.spd != null && fix.spd >= 0 ? Math.round(fix.spd * 100) / 100 : null,
       s: this.seg,
     };
+    const cad = this.cadSource ? this.cadSource.spm : null;
+    if (cad) p.cad = cad;
 
     // Velocidade recente (janela de 20 s e de 6 s)
     this.recent.push({ t: p.t, lat: p.lat, lon: p.lon });

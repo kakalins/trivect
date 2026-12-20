@@ -1,6 +1,6 @@
 // Armazenamento local (IndexedDB). Nada sai do aparelho.
 const DB_NAME = 'trivect';
-const DB_VER = 2;
+const DB_VER = 3;
 let dbp = null;
 
 function open() {
@@ -20,6 +20,11 @@ function open() {
       if (!d.objectStoreNames.contains('routes')) d.createObjectStore('routes', { keyPath: 'id' });
       if (!d.objectStoreNames.contains('segments')) d.createObjectStore('segments', { keyPath: 'id' });
       if (!d.objectStoreNames.contains('gear')) d.createObjectStore('gear', { keyPath: 'id' });
+      // Fase 3: amostras de saúde (Apple Saúde / Mi Band)
+      if (!d.objectStoreNames.contains('health')) {
+        const hs = d.createObjectStore('health', { keyPath: 'id' });
+        hs.createIndex('tt', ['type', 't']);
+      }
     };
     r.onsuccess = () => res(r.result);
     r.onerror = () => { dbp = null; rej(r.error); };
@@ -43,7 +48,7 @@ export function summaryOf(a) {
   const s = stats ? { ...stats } : {};
   delete s.cum; delete s.mov; delete s.splits;
   return { id, type, name, start, end, source, stats: s, gaps: (a.gaps || []).length,
-    gearId: a.gearId || null, track: a.track || null };
+    gearId: a.gearId || null, track: a.track || null, hr: a.hr || null };
 }
 
 export function saveActivity(a) {
@@ -68,6 +73,9 @@ export const get = (store, id) => run(store, 'readonly', (t) => t.objectStore(st
 export const all = (store) => run(store, 'readonly', (t) => t.objectStore(store).getAll());
 export const del = (store, id) => run(store, 'readwrite', (t) => { t.objectStore(store).delete(id); });
 export const markersOf = (actId) => run('markers', 'readonly', (t) => t.objectStore('markers').index('actId').getAll(actId));
+export const putMany = (store, arr) => run(store, 'readwrite', (t) => { const s = t.objectStore(store); for (const o of arr) s.put(o); });
+export const healthRange = (type, t0, t1) => run('health', 'readonly', (t) =>
+  t.objectStore('health').index('tt').getAll(IDBKeyRange.bound([type, t0], [type, t1])));
 export const uid = (p = 'x') => p + Date.now().toString(36) + Math.random().toString(36).slice(2, 7);
 
 export const kvGet = (k) => run('kv', 'readonly', (t) => t.objectStore('kv').get(k));
