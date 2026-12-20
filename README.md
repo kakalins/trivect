@@ -2,7 +2,13 @@
 
 PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem rede social, sem conta, sem servidor: todos os dados ficam no iPhone.
 
-## Fase 3 (esta versão, 0.3.0)
+## 0.3.1
+
+- **Importar a exportação do app Saúde** (Saúde → sua foto → Exportar Todos os Dados de Saúde → Salvar em Arquivos → Trivect → Progresso → Importar exportação do Saúde). Não precisa criar atalho. O arquivo é lido aos pedaços, então funciona mesmo com centenas de MB
+- **Passo a passo com imagens** dentro do app (Progresso → Passo a passo com imagens)
+- O Atalho do iOS virou uma opção avançada
+
+## Fase 3 (0.3.0)
 
 - **Saúde da Mi Band:** Mi Fitness → Apple Saúde → Atalho “Trivect Saúde” → botão **Colar do Atalho** (aba Progresso). Traz FC, sono, passos, FC de repouso e SpO₂. O passo a passo do Atalho está no próprio app
 - **Painel de saúde:** FC de repouso, sono da última noite, passos e SpO₂, com gráficos de 14 dias

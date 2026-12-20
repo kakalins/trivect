@@ -10,8 +10,10 @@ import * as A from './analysis.js';
 import * as H from './health.js';
 import * as D from './detect.js';
 import * as AV from './askvoice.js';
+import { importHealthExport } from './healthexport.js';
+import { guideHtml } from './guide.js';
 
-const VERSION = '0.3.0';
+const VERSION = '0.3.1';
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -1328,12 +1330,16 @@ async function healthSection(list) {
       <div><small>Sono · 14 dias</small>${bars(days.map((d) => d.sleepMin), '#a66bff', fmtSleep)}</div>
       <div><small>Passos · 14 dias</small>${bars(days.map((d) => d.steps), '#4fc3a1', (v) => v.toLocaleString('pt-BR'))}</div>
       <div><small>FC repouso · 14 dias</small>${bars(days.map((d) => d.rhr), '#e5484d', (v) => v + ' bpm')}</div>
-    </div>` : '<p class="hint">Ainda não há dados da Mi Band. Crie o Atalho “Trivect Saúde” uma vez (botão abaixo) e depois é só rodá-lo e tocar em Colar.</p>'}
-    <div class="row-btns">
-      <button id="hPaste" class="primary">📋 Colar do Atalho</button>
-      <label class="btn ghost">⬆ Arquivo<input id="hFile" type="file" hidden></label>
-    </div>
-    <button id="hHelp" class="ghost wide">❓ Como criar o Atalho “Trivect Saúde”</button>
+    </div>` : '<p class="hint">Ainda não há dados da Mi Band. Veja o passo a passo com imagens (botão abaixo): são 5 passos e não precisa criar atalho.</p>'}
+    <label class="btn primary wide">📦 Importar exportação do Saúde<input id="hExport" type="file" hidden></label>
+    <button id="hGuide" class="ghost wide">🖼 Passo a passo com imagens</button>
+    <details class="adv"><summary>Opção avançada: Atalho do iOS</summary>
+      <div class="row-btns">
+        <button id="hPaste" class="ghost">📋 Colar do Atalho</button>
+        <label class="btn ghost">⬆ Arquivo de texto<input id="hFile" type="file" hidden></label>
+      </div>
+      <button id="hHelp" class="ghost wide">❓ Como criar o Atalho</button>
+    </details>
     ${lastSync ? `<p class="hint">Última importação: ${G.fmtDate(lastSync)} às ${G.fmtTime(lastSync)}</p>` : ''}
     <h3>Carga de treino semanal</h3>
     ${weeks.some((w) => w) ? `<div class="load">${weeks.map((w, i) => `<div><b>${w}</b><small>${i === 3 ? 'esta semana' : i === 2 ? 'semana passada' : `há ${3 - i} semanas`}</small></div>`).join('')}</div>
@@ -1354,6 +1360,58 @@ function bindHealth() {
   };
   $('#hFile').onchange = async (e) => { const f = e.target.files[0]; if (f) importHealthText(await f.text()); };
   $('#hHelp').onclick = shortcutHelp;
+  $('#hGuide').onclick = showGuide;
+  $('#hExport').onchange = (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importExportFile(f); };
+}
+
+function showGuide() {
+  const f = openFull(`<div class="full-head"><b>Dados da Mi Band no Trivect</b><small>Mi Band → Mi Fitness → Saúde → arquivo → Trivect</small></div>
+    <div class="scroll-pad">${guideHtml()}</div>
+    <div class="full-foot"><button id="gdClose" class="primary">Entendi</button></div>`);
+  $('#gdClose').onclick = f.close;
+}
+
+async function importExportFile(file) {
+  if (!/\.(zip|xml)$/i.test(file.name)) {
+    toast('Escolha o arquivo exportação.zip (ou export.zip) que o app Saúde criou.', null, 5000); return;
+  }
+  const first = !(await db.kvGet('healthSync'));
+  const days = await ask(`<b>Importar quais dados?</b><br><small>${h(file.name)} · ${G.num(file.size / 1048576, 1)} MB</small>`, [
+    { label: 'Últimos 30 dias', value: 30, cls: first ? '' : 'primary' },
+    { label: 'Últimos 90 dias', value: 90 },
+    { label: 'Último ano', value: 365, cls: first ? 'primary' : '' },
+    { label: 'Tudo', value: 36500 },
+    { label: 'Cancelar', value: null }]);
+  if (!days) return;
+  const ctl = new AbortController();
+  const m = $('#modal');
+  m.innerHTML = `<div class="sheet"><div class="sheet-msg"><b>Lendo os dados do Saúde…</b><br><small>Não feche o Trivect. Arquivos grandes levam alguns minutos.</small></div>
+    <div class="bar"><div id="impBar" style="width:0%"></div></div><p class="hint" id="impTxt">0%</p>
+    <div class="sheet-btns"><button id="impCancel">Cancelar</button></div></div>`;
+  m.hidden = false;
+  $('#impCancel').onclick = () => ctl.abort();
+  let wl = null;
+  try { wl = await navigator.wakeLock?.request('screen'); } catch (e) { /* ignora */ }
+  let last = 0;
+  try {
+    const sinceMs = Date.now() - days * 86400e3;
+    const r = await importHealthExport(file, { sinceMs, signal: ctl.signal, onProgress: (f, n) => {
+      const now = performance.now(); if (now - last < 250) return; last = now;
+      $('#impBar').style.width = `${Math.round(f * 100)}%`;
+      $('#impTxt').textContent = `${Math.round(f * 100)}% · ${n.toLocaleString('pt-BR')} medições encontradas`;
+    } });
+    m.hidden = true; m.innerHTML = '';
+    if (!r.total) { toast('O arquivo não tem dados de FC, sono ou passos nesse período. Confira se o Mi Fitness está enviando para o Saúde (passo 1 do guia).', null, 7000); return; }
+    await db.kvSet('healthSync', Date.now());
+    const names = { hr: 'FC', rhr: 'FC repouso', sleep: 'sono', steps: 'passos', spo2: 'SpO₂', kcal: 'calorias', weight: 'peso' };
+    toast(`Importado: ${Object.entries(r.counts).map(([k, v]) => `${v.toLocaleString('pt-BR')} de ${names[k]}`).join(', ')}.`, null, 7000);
+    const list = await db.listSummaries();
+    await refreshHr(list.filter((a) => (a.end || a.start) >= r.t0 - 60e3 && a.start <= r.t1 + 60e3).map((a) => a.id));
+    if (currentTab === 'progress') renderProgress();
+  } catch (err) {
+    m.hidden = true; m.innerHTML = '';
+    toast('Não foi possível importar: ' + err.message, null, 6000);
+  } finally { try { wl && wl.release(); } catch (e) { /* ignora */ } }
 }
 
 async function importHealthText(text) {

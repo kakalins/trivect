@@ -266,3 +266,12 @@ textarea.text-in { min-height: 64px; resize: vertical; }
 .help ol { padding-left: 20px; } .help li { margin-bottom: 10px; }
 .help code, .help pre { background: var(--card2); border-radius: 6px; padding: 1px 5px; font-size: 13px; }
 .help pre { padding: 8px; white-space: pre-wrap; word-break: break-all; }
+
+/* ---------- 0.3.1: guia ilustrado ---------- */
+.guide .gstep { display: grid; grid-template-columns: 34px 1fr; gap: 6px 12px; background: var(--card); border-radius: var(--radius); padding: 14px; margin: 12px 0; }
+.gnum { width: 30px; height: 30px; border-radius: 50%; background: var(--accent); color: #fff; font-weight: 700; display: flex; align-items: center; justify-content: center; }
+.gbody h4 { margin: 4px 0 4px; }
+.gbody p { margin: 0; font-size: 15px; }
+.guide-phone { grid-column: 1 / -1; width: 62%; max-width: 240px; justify-self: center; margin-top: 10px; filter: drop-shadow(0 6px 14px rgba(0,0,0,.35)); }
+details.adv { margin-top: 12px; background: var(--card); border-radius: var(--radius); padding: 10px 12px; }
+details.adv summary { color: var(--muted); font-size: 14px; }
