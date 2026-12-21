@@ -66,6 +66,9 @@ export function parseText(text) {
     const s = { type, t, t2, v: parseNum(vRaw), src: src.trim() };
     if (type === 'sleep') { s.stage = String(vRaw || '').trim(); s.v = null; if (!t2) { bad++; continue; } }
     else if (s.v == null) { bad++; continue; }
+    // minutos sem medição vêm como 0 quando "Preencher Inf. Ausente" está ligado no Atalho: ignora
+    if ((type === 'hr' || type === 'rhr') && (s.v < 25 || s.v > 250)) { bad++; continue; }
+    if ((type === 'spo2' && s.v <= 0) || (type === 'steps' && s.v < 0)) { bad++; continue; }
     if (type === 'spo2' && s.v <= 1) s.v *= 100;
     s.id = `${type}|${t}|${s.src}`;
     out.push(s);
