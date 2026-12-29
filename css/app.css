@@ -277,3 +277,28 @@ details.adv { margin-top: 12px; background: var(--card); border-radius: var(--ra
 details.adv summary { color: var(--muted); font-size: 14px; }
 
 label.btn.disabled { opacity: .4; pointer-events: none; }
+
+/* ---------- Fase 4: náutica e segurança ---------- */
+.controls .span2, .controls.sub .span2 { grid-column: 1 / -1; }
+.warrow { display: inline-block; line-height: 1; font-weight: 700; color: #1e90ff; }
+.fc td { font-size: 14px; } .fc tr.strong td { color: var(--warn); font-weight: 600; }
+.mob { background: #3a0d0d; border: 2px solid var(--danger); border-radius: 16px; padding: 12px; margin: 8px 0; color: #fff; }
+.mob-head { font-weight: 800; letter-spacing: .5px; display: flex; justify-content: space-between; align-items: baseline; }
+.mob-head small { color: #f5b5b5; font-weight: 400; letter-spacing: 0; }
+.mob-body { display: flex; align-items: center; gap: 16px; margin: 8px 0; }
+.mob-arrow { font-size: 64px; line-height: 1; color: #ffcf33; transition: transform .4s; }
+.mob-body b { font-size: 38px; display: block; } .mob-body small { color: #f5b5b5; }
+.mob-btns { display: flex; gap: 8px; flex-wrap: wrap; } .mob-btns > * { flex: 1; text-decoration: none; }
+.mob-mk { background: #e5484d !important; }
+.sos-calls { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+.sos-calls .btn { flex-direction: column; font-size: 22px; font-weight: 800; text-decoration: none; }
+.sos-calls .btn small { font-size: 11px; font-weight: 400; }
+.sheet-btns a.btn { text-decoration: none; }
+.mnv { width: 26px; height: 26px; border-radius: 50%; background: #fff; color: #1b1f22; font-weight: 800; display: flex; align-items: center; justify-content: center; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+.mnv.cambada { background: #4fc3a1; } .mnv.jibe { background: #a66bff; color: #fff; }
+.wind-badge { background: var(--card); color: var(--fg); border-radius: 12px; padding: 6px 10px; display: flex; flex-direction: column; align-items: center; box-shadow: 0 2px 8px rgba(0,0,0,.35); }
+.wind-badge .warrow { font-size: 26px; } .wind-badge b { font-size: 16px; } .wind-badge small { font-size: 10px; color: var(--muted); }
+.boat { width: 30px; height: 30px; display: flex; align-items: center; justify-content: center; color: #ff6b35; font-size: 24px; text-shadow: 0 0 3px #fff, 0 0 6px #000; }
+.rp-ctl { padding: 10px 14px; } .rp-ctl input { width: 100%; }
+.rp-btns { display: flex; gap: 8px; align-items: center; margin-top: 6px; } .rp-clock { flex: 1; text-align: center; font-variant-numeric: tabular-nums; color: var(--muted); }
+.mob-btns .ghost { color: #fff; border-color: #f5b5b5; }

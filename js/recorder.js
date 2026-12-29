@@ -22,7 +22,7 @@ class KF {
 }
 
 const SNAP_KEYS = ['state', 'type', 'points', 'seg', 'start', 'activeMs', 'dist', 'gain', 'gaps',
-  'nextSplit', 'lastSplitActive', 'altRef', 'altEma', 'typeChanges'];
+  'nextSplit', 'lastSplitActive', 'altRef', 'altEma', 'typeChanges', 'mob'];
 
 export class Recorder extends EventTarget {
   constructor(getSettings) {
@@ -57,6 +57,7 @@ export class Recorder extends EventTarget {
     this.curSpeed = 0;
     this.weak = false;
     this.typeChanges = []; // mudanças de tipo confirmadas durante a gravação [{t, type}]
+    this.mob = null;       // homem ao mar {lat, lon, t}
   }
 
   get cfg() {

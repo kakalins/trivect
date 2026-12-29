@@ -2,6 +2,19 @@
 
 PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem rede social, sem conta, sem servidor: todos os dados ficam no iPhone.
 
+## Fase 4 (0.4.0): esportes náuticos e segurança
+
+- **Previsão de vento e ondas** para as próximas 24 h no local (vento, rajadas, ondas, período, chuva), antes de sair
+- **Camada náutica OpenSeaMap** (boias, faróis, canais) nos mapas das atividades na água
+- **Ao vivo na vela:** rumo, vento do momento e ângulo ao vento (boreste/bombordo). **Na remada:** remadas por minuto e ritmo por 500 m
+- **Cambadas e jibes** detectadas automaticamente, com horário, rumos e perda de velocidade; marcadas no mapa
+- **VMG** contra e a favor do vento, ângulo médio ao vento, tempo em cada amura e em cada ponto de vela, com o vento real do local e do horário (Open-Meteo)
+- **Identificação na água:** remada, vela ou motor, ao vivo (pergunta por voz) e no final
+- **Replay** animado de qualquer atividade, com rumo, velocidade e ângulo ao vento
+- **🛟 Homem ao mar:** um toque marca o ponto; distância, rumo e seta até a pessoa, também no Modo bolso; atalhos para 185 (Marinha) e 193
+- **🆘 SOS:** mensagem pronta com a localização para WhatsApp, SMS ou outro app, e atalhos para 193, 192, 190 e 185
+- **Pôr do sol:** horário na tela inicial e avisos por voz 45 e 15 minutos antes; com rota, avisa se o ritmo atual vai terminar depois do pôr do sol
+
 ## 0.3.2: biometria opcional pelo Strava
 
 - **Regra:** o Trivect grava a atividade com o GPS do iPhone. A biometria da Mi Band é **opcional** e entra por um arquivo do Strava, associado pela data e pelo horário
@@ -90,7 +103,7 @@ Ao subir uma versão nova, altere `VERSION` no `sw.js`. O app avisa "Nova versã
 
 2. ~~Navegação e análise~~ (pronta)
 3. ~~Biometria e detecção~~ (pronta)
-4. Água: identificação de vela, remo e motor, cambadas e jibes, vento real, VMG, previsão marinha, OpenSeaMap, homem ao mar, cadência de remada e ritmo /500 m, replay
+4. ~~Água~~ (pronta). Água: identificação de vela, remo e motor, cambadas e jibes, vento real, VMG, previsão marinha, OpenSeaMap, homem ao mar, cadência de remada e ritmo /500 m, replay
 5. Vídeo 3D para o Instagram (MP4 9:16, 1:1, 16:9)
 
 Mapas © colaboradores do OpenStreetMap, OpenTopoMap (CC-BY-SA), Esri. Leaflet (BSD-2).

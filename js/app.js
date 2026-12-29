@@ -13,15 +13,16 @@ import * as AV from './askvoice.js';
 import { importHealthExport } from './healthexport.js';
 import { guideHtml } from './guide.js';
 import { parseBioFile, bestMatch, toTrackPoints } from './bioimport.js';
+import * as N from './nautical.js';
 
-const VERSION = '0.3.2';
+const VERSION = '0.4.0';
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 // ---------- Ajustes ----------
 const DEF = { autoPause: true, voice: true, maxAcc: 30, lastType: 'caminhada', baseLayer: 'topo', followRouteId: null,
-  age: null, hrMax: null, detect: true, voiceQ: true,
+  age: null, hrMax: null, detect: true, voiceQ: true, seamarks: true, lastPos: null,
   goals: { weekFoot: 0, monthFoot: 0, weekWater: 0, monthWater: 0 },
   mapFilter: { foot: true, water: true, markers: true, routes: true } };
 let S = loadSettings();
@@ -95,11 +96,17 @@ function baseLayers() {
       { ...o, maxNativeZoom: 18, maxZoom: 19, attribution: 'Imagens © Esri, Maxar, Earthstar Geographics' }),
   };
 }
+const SEAMARK = '⚓ Náutico (OpenSeaMap)';
 function makeMap(el, opts = {}) {
+  const { nautical, ...mapOpts } = opts;
   const layers = baseLayers();
-  const m = L.map(el, { zoomControl: false, ...opts });
+  const m = L.map(el, { zoomControl: false, ...mapOpts });
   (layers[LAYER_NAMES[S.baseLayer]] || layers['Topográfico']).addTo(m);
-  L.control.layers(layers, null, { position: 'topright' }).addTo(m);
+  // boias, faróis, canais e profundidades por cima do mapa
+  const sea = L.tileLayer('https://tiles.openseamap.org/seamark/{z}/{x}/{y}.png', { maxNativeZoom: 18, maxZoom: 19, attribution: '© OpenSeaMap' });
+  if (nautical && S.seamarks !== false) sea.addTo(m);
+  L.control.layers(layers, { [SEAMARK]: sea }, { position: 'topright' }).addTo(m);
+  m.on('overlayadd overlayremove', (e) => { if (e.name === SEAMARK && nautical) { S.seamarks = e.type === 'overlayadd'; saveSettings(); } });
   L.control.zoom({ position: 'bottomright' }).addTo(m);
   m.on('baselayerchange', (e) => {
     const k = Object.keys(LAYER_NAMES).find((key) => LAYER_NAMES[key] === e.name);
@@ -358,7 +365,8 @@ async function renderIdle() {
     <label class="row route-row"><span>🧭 Seguir rota<small>Avisa por voz se você sair dela</small></span>
       <select id="idleRoute"><option value="">Nenhuma</option>${routes.map((r) => `<option value="${r.id}" ${r.id === S.followRouteId ? 'selected' : ''}>${h(r.name)}</option>`).join('')}</select></label>
     <button id="btnStart" class="primary big">Iniciar ${h(t.label.toLowerCase())}</button>
-    ${t.cat === 'water' ? '<p class="hint">🌊 Leve o iPhone numa capa estanque presa ao corpo ou ao barco. A rota vem do GPS do iPhone, não da Mi Band.</p>' : ''}
+    ${t.cat === 'water' ? '<p class="hint">🌊 Leve o iPhone numa capa estanque presa ao corpo ou ao barco. A rota vem do GPS do iPhone, não da Mi Band.</p><button id="btnForecast" class="ghost wide">🌬 Previsão de vento e ondas aqui</button>' : ''}
+    <p class="hint" id="sunLine"></p>
     <p class="hint">Durante a gravação, deixe o Trivect aberto. Com a tela bloqueada, o iPhone pausa o GPS do app. Use o <b>Modo bolso</b>.</p>
     ${isStandalone() ? '' : '<p class="hint warn">Instale o Trivect na Tela de Início (Compartilhar → Adicionar à Tela de Início). Usando só no Safari, o iPhone pode apagar os dados salvos.</p>'}`;
   $$('.type', $('#rec-idle')).forEach((b) => (b.onclick = () => {
@@ -366,11 +374,58 @@ async function renderIdle() {
   }));
   $('#idleRoute').onchange = (e) => { S.followRouteId = e.target.value || null; saveSettings(); };
   $('#btnStart').onclick = startAcquire;
+  if ($('#btnForecast')) $('#btnForecast').onclick = showForecast;
+  showSunLine();
+}
+
+const PADDLE = ['caiaque', 'canoa', 'remo'];
+const SAIL = ['vela', 'vela_oceano'];
+function showSunLine() {
+  const el = $('#sunLine'), p = S.lastPos;
+  if (!el || !p) return;
+  const st = N.sunTimes(new Date(), p.lat, p.lon);
+  if (!st) return;
+  const now = Date.now();
+  el.textContent = now < st.sunset
+    ? `☀️ Pôr do sol hoje às ${G.fmtTime(st.sunset)} (daqui a ${fmtLeft(st.sunset - now)}).`
+    : `🌙 O sol já se pôs (${G.fmtTime(st.sunset)}). Nascer amanhã por volta das ${G.fmtTime(st.sunrise + 86400e3)}.`;
+}
+function fmtLeft(ms) {
+  const m = Math.round(ms / 60e3), hh = Math.floor(m / 60), mm = m % 60;
+  return hh ? `${hh} h ${String(mm).padStart(2, '0')} min` : `${mm} min`;
+}
+function herePos() {
+  return new Promise((res) => {
+    if (rec.lastFix) return res(rec.lastFix);
+    if (!navigator.geolocation) return res(S.lastPos);
+    navigator.geolocation.getCurrentPosition((p) => res({ lat: p.coords.latitude, lon: p.coords.longitude }), () => res(S.lastPos), { enableHighAccuracy: false, timeout: 10000, maximumAge: 600000 });
+  });
+}
+const arrow = (deg, size = 18) => `<span class="warrow" style="font-size:${size}px;transform:rotate(${Math.round(deg)}deg)">↑</span>`;
+async function showForecast() {
+  const pos = await herePos();
+  if (!pos) { toast('Não sei onde você está. Permita a localização e tente de novo.'); return; }
+  const f = openFull(`<div class="full-head"><b>🌬 Vento e ondas</b><small>Próximas 24 h aqui (${pos.lat.toFixed(3)}, ${pos.lon.toFixed(3)}) · Open-Meteo</small></div>
+    <div class="scroll-pad" id="fcBody"><p class="hint">Carregando previsão…</p></div>
+    <div class="full-foot"><button id="fcClose" class="primary">Fechar</button></div>`);
+  $('#fcClose').onclick = f.close;
+  try {
+    const rows = await N.marineForecast(pos.lat, pos.lon, 24);
+    const st = N.sunTimes(new Date(), pos.lat, pos.lon);
+    $('#fcBody').innerHTML = `${st ? `<p class="hint">☀️ Nascer ${G.fmtTime(st.sunrise)} · pôr do sol ${G.fmtTime(st.sunset)}</p>` : ''}
+      <table class="splits fc"><thead><tr><th>Hora</th><th>Vento</th><th>Rajada</th><th>Ondas</th><th>Chuva</th></tr></thead><tbody>${rows.map((r) => `<tr class="${r.gust >= 25 ? 'strong' : ''}">
+        <td>${r.time.slice(11, 16)}</td>
+        <td>${arrow(r.dir + 180)} ${Math.round(r.spd)} nós <small>${N.dirName(r.dir)}</small></td>
+        <td>${Math.round(r.gust)}</td>
+        <td>${r.wave != null ? `${G.num(r.wave, 1)} m <small>${r.period ? Math.round(r.period) + ' s' : ''}</small>` : '—'}</td>
+        <td>${r.rain != null ? r.rain + '%' : ''}</td></tr>`).join('')}</tbody></table>
+      <p class="hint">A seta mostra para onde o vento sopra; a sigla, de onde ele vem. Linhas em destaque: rajadas de 25 nós ou mais. Ondas só aparecem perto do mar. Confira sempre os avisos da Marinha antes de sair.</p>`;
+  } catch (e) { $('#fcBody').innerHTML = '<p class="hint warn">Não foi possível carregar a previsão. Verifique a internet.</p>'; }
 }
 
 function startAcquire() {
   voice.unlock();
-  if (typeById(selType).cat === 'foot') cadence.start(); // pede o acelerômetro neste toque
+  if (typeById(selType).cat === 'foot' || PADDLE.includes(selType)) cadence.start(); // pede o acelerômetro neste toque
   rec.acquire(selType);
   $('#rec-acq').innerHTML = `
     <div class="acq">
@@ -390,6 +445,8 @@ async function beginRecording() {
   if (rec.state !== 'acquiring') return;
   rec.begin();
   liveDet = new D.LiveDetector(rec.type);
+  liveWind = null; sunWarned = {}; lastSunCheck = 0;
+  if (SAIL.includes(rec.type) && rec.lastFix) N.currentWind(rec.lastFix.lat, rec.lastFix.lon).then((w) => { liveWind = w; updateLive(); }).catch(() => {});
   if (S.voice) voice.say(`${typeById(rec.type).label} iniciada`);
   await setupNav();
   setupLive();
@@ -422,9 +479,10 @@ function setupLive() {
     </div>
     <div class="stats3 small">
       <div><b id="lvAvg">--</b><small id="lvAvgU">média</small></div>
-      <div><b id="lvAlt">--</b><small>altitude (m)</small></div>
-      <div><b id="lvAcc">--</b><small>precisão (m)</small></div>
+      <div><b id="lvAlt">--</b><small id="lvAltU">${t.cat === 'water' ? (PADDLE.includes(rec.type) ? 'remadas/min' : 'rumo') : 'altitude (m)'}</small></div>
+      <div><b id="lvAcc">--</b><small id="lvAccU">${SAIL.includes(rec.type) ? 'vento' : 'precisão (m)'}</small></div>
     </div>
+    <div id="mobPanel" class="mob" hidden></div>
     <div id="navBar" class="navbar" hidden></div>
     <div class="map-wrap"><div id="liveMap" class="map"></div>
       <button id="btnFollow" class="map-btn" hidden>◎ Centralizar</button></div>
@@ -433,9 +491,13 @@ function setupLive() {
       <button id="btnMark" class="ghost">📍 Marcar ponto</button>
       <button id="btnBackHome" class="ghost">↩ Voltar ao início</button>
     </div>
+    <div class="controls sub">
+      ${t.cat === 'water' ? '<button id="btnMob" class="danger">🛟 Homem ao mar</button>' : ''}
+      <button id="btnSos" class="danger ${t.cat === 'water' ? '' : 'span2'}">🆘 SOS</button>
+    </div>
     <p class="hint center" id="lvType">${t.icon} ${h(t.label)}</p>`;
   if (liveMap) { liveMap.remove(); liveMap = null; }
-  liveMap = makeMap($('#liveMap'));
+  liveMap = makeMap($('#liveMap'), { nautical: t.cat === 'water' });
   liveLine = L.polyline([], { color: '#ff6b35', weight: 5 }).addTo(liveMap);
   liveDot = null; routeLine = null; follow = true; lastSegDrawn = null;
   const segs = segmentsOf(rec.points);
@@ -449,6 +511,9 @@ function setupLive() {
   };
   $('#btnMark').onclick = addLiveMarker;
   $('#btnBackHome').onclick = startTrackback;
+  if ($('#btnMob')) $('#btnMob').onclick = markMob;
+  $('#btnSos').onclick = openSos;
+  if (rec.mob) showMob();
   drawRouteOnLive();
   renderControls();
   updateLive();
@@ -535,8 +600,23 @@ function updateLive() {
   $('#lvAvg').textContent = av; $('#lvAvgU').textContent = 'média ' + au;
   $('#lvGain').textContent = Math.round(rec.gain);
   const f = rec.lastFix;
-  $('#lvAlt').textContent = f && f.alt != null ? Math.round(f.alt) : '--';
-  $('#lvAcc').textContent = f ? Math.round(f.acc) : '--';
+  const tt = typeById(type);
+  if (tt.cat === 'water') {
+    const cog = liveCog();
+    if (PADDLE.includes(type)) {
+      const spm = cadence.spm;
+      $('#lvAlt').textContent = spm ? spm : '--';
+      $('#lvAvg').textContent = rec.curSpeed > 0.3 ? G.fmtDur(500 / rec.curSpeed) : '--:--'; $('#lvAvgU').textContent = 'ritmo /500 m';
+    } else $('#lvAlt').textContent = cog != null ? `${Math.round(cog)}° ${N.dirName(cog)}` : '--';
+    if (SAIL.includes(type)) {
+      const w = liveWind;
+      $('#lvAcc').textContent = w ? `${Math.round(w.spd)} ${N.dirName(w.dir)}` : '--';
+      $('#lvAccU').textContent = w && cog != null ? `vento · ${Math.round(Math.abs(N.angDiff(w.dir, cog)))}° ${N.angDiff(w.dir, cog) > 0 ? 'boreste' : 'bombordo'}` : 'vento (nós)';
+    } else $('#lvAcc').textContent = f ? Math.round(f.acc) : '--';
+  } else {
+    $('#lvAlt').textContent = f && f.alt != null ? Math.round(f.alt) : '--';
+    $('#lvAcc').textContent = f ? Math.round(f.acc) : '--';
+  }
   $('#liveStatus').innerHTML = statusText();
   const ct = $('#lvType');
   if (ct) { const t = typeById(currentType()); ct.textContent = `${t.icon} ${t.label}${rec.typeChanges.length ? ' (trecho atual)' : ''}`; }
@@ -550,6 +630,7 @@ function updateLive() {
       : `${navIsTrackback ? '↩ Volta ao início' : '🧭 ' + h(nav.route.name)} · faltam <b>${rd} ${ru}</b>`;
   } else if (nav) { nb.hidden = false; nb.className = 'navbar'; nb.textContent = `🧭 ${nav.route.name}: aguardando posição…`; }
   else nb.hidden = true;
+  if (rec.mob) updateMob();
   updatePocket();
 }
 
@@ -565,7 +646,7 @@ async function finishRecording() {
     await saveNewActivity(act);
     afterRecording();
     cadence.stop();
-    const finalId = await reviewActivity(act);
+    const finalId = typeById(act.type).cat === 'water' ? await reviewWater(act) : await reviewActivity(act);
     openDetail(finalId || act.id);
   } else if (r === 'discard') {
     cadence.stop();
@@ -596,8 +677,11 @@ function afterRecording() {
 }
 
 // Eventos do gravador
+let lastPosSave = 0;
 rec.addEventListener('fix', (e) => {
   const f = e.detail;
+  S.lastPos = { lat: +f.lat.toFixed(4), lon: +f.lon.toFixed(4) };
+  if (Date.now() - lastPosSave > 120000) { lastPosSave = Date.now(); saveSettings(); }
   if (rec.state === 'acquiring') {
     const el = $('#acqAcc');
     if (el) el.textContent = `± ${Math.round(f.acc)} m`;
@@ -632,7 +716,7 @@ rec.addEventListener('point', (e) => {
   }
 });
 rec.addEventListener('update', updateLive);
-rec.addEventListener('tick', updateLive);
+rec.addEventListener('tick', () => { updateLive(); checkSunset(); });
 rec.addEventListener('status', () => { recMode(); renderControls(); updateLive(); });
 rec.addEventListener('split', (e) => {
   if (!S.voice) return;
@@ -669,7 +753,30 @@ rec.addEventListener('error', (e) => {
 
 // ---------- Identificação ao vivo + pergunta por voz (itens 57, 58) ----------
 function currentType() { return rec.typeChanges.length ? rec.typeChanges.at(-1).type : rec.type; }
+// Na água: remada, vela ou motor, pelos últimos 3 minutos
+let waterAsked = {};
+async function runWaterDetection() {
+  const now = rec.points.at(-1).t;
+  let k = rec.points.length - 1;
+  while (k > 0 && now - rec.points[k - 1].t < 180e3) k--;
+  if (now - rec.points[k].t < 150e3) return;
+  const r = N.analyzeWater(rec.points.slice(k));
+  if (!r) return;
+  const cur = currentType();
+  const target = r.kind === 'motor' ? (cur === 'jetski' ? null : 'motor') : r.kind === 'remada' ? (PADDLE.includes(cur) ? null : 'caiaque') : (SAIL.includes(cur) ? null : 'vela');
+  if (!target || target === cur || (waterAsked[target] && now - waterAsked[target] < 15 * 60e3)) return;
+  waterAsked[target] = now;
+  const label = typeById(target).label;
+  questionOpen = true;
+  const ans = await AV.askQuestion({ html: `Parece <b>${h(label.toLowerCase())}</b> (${h(r.why)}). Registrar este trecho assim?`, text: `Parece ${label}. Registrar este trecho assim?`,
+    speak: `Parece ${label.toLowerCase()}. Registrar este trecho assim? Responda sim ou não.`, options: [{ label: 'Sim', value: 'yes' }, { label: 'Não', value: 'no' }] },
+  { voiceOn: S.voiceQ && S.voice, hosts: [$('#rec-live'), $('#pocket')] });
+  questionOpen = false;
+  if (ans === 'yes') { rec.typeChanges.push({ t: rec.points[k].t, type: target }); rec.persist(); if (S.voice) voice.say(`Certo. Registrando como ${label.toLowerCase()}.`); updateLive(); }
+}
+
 async function runLiveDetection() {
+  if (typeById(rec.type).cat === 'water') return runWaterDetection();
   liveDet.type = currentType();
   const r = liveDet.update(rec.points);
   if (!r) return;
@@ -704,6 +811,109 @@ async function runLiveDetection() {
   } else liveDet.decline(r.kind, now); // sem resposta: pergunta de novo só daqui a 10 min (e na revisão final)
 }
 
+
+// ======================================================================
+// SEGURANÇA: homem ao mar, SOS e pôr do sol
+// ======================================================================
+let liveWind = null, sunWarned = {}, lastSunCheck = 0, mobMarker = null;
+function liveCog() {
+  const pts = rec.points;
+  if (pts.length < 2) return rec.lastFix && rec.lastFix.hdg != null && rec.lastFix.hdg >= 0 ? rec.lastFix.hdg : null;
+  const b = pts.at(-1);
+  let k = pts.length - 2;
+  while (k > 0 && b.t - pts[k].t < 8000) k--;
+  return G.dist(pts[k], b) > 4 ? N.bearing(pts[k], b) : null;
+}
+
+async function markMob() {
+  const f = rec.lastFix;
+  if (!f) { toast('Aguardando o GPS…'); return; }
+  rec.mob = { lat: f.lat, lon: f.lon, t: Date.now() };
+  rec.persist();
+  voice.beep(3);
+  voice.say('Homem ao mar marcado. Não tire os olhos da pessoa. Aponte para ela.');
+  try { await db.put('markers', { id: db.uid('m'), actId: 'a' + rec.start, kind: 'mob', lat: f.lat, lon: f.lon, placed: 'gps', t: Date.now(), note: 'Homem ao mar' }); } catch (e) { /* ignora */ }
+  showMob();
+}
+function showMob() {
+  const p = $('#mobPanel');
+  if (!p) return;
+  p.hidden = false;
+  p.innerHTML = `<div class="mob-head">🛟 HOMEM AO MAR <small>marcado às ${G.fmtTime(rec.mob.t)}</small></div>
+    <div class="mob-body"><div id="mobArrow" class="mob-arrow">↑</div><div><b id="mobDist">--</b><small id="mobBrg"></small></div></div>
+    <div class="mob-btns"><a class="btn danger" href="tel:185">📞 185 Marinha</a><a class="btn danger" href="tel:193">📞 193</a><button id="mobEnd" class="ghost">Encerrar alerta</button></div>`;
+  $('#mobEnd').onclick = async () => {
+    const ok = await ask('Encerrar o alerta de homem ao mar? O ponto continua salvo no mapa da atividade.', [{ label: 'Encerrar', value: true, cls: 'danger' }, { label: 'Manter', value: false }]);
+    if (ok) { rec.mob = null; rec.persist(); p.hidden = true; if (mobMarker) { mobMarker.remove(); mobMarker = null; } }
+  };
+  if (liveMap) {
+    if (mobMarker) mobMarker.remove();
+    mobMarker = L.marker([rec.mob.lat, rec.mob.lon], { icon: L.divIcon({ html: '<div class="mk mk-emoji mob-mk">🛟</div>', className: 'mk-wrap', iconSize: [40, 40], iconAnchor: [20, 20] }) }).addTo(liveMap);
+  }
+  updateMob();
+}
+function updateMob() {
+  const f = rec.lastFix, m = rec.mob;
+  if (!f || !m || !$('#mobDist')) return;
+  const d = G.dist(f, m), brg = N.bearing(f, m), cog = liveCog();
+  $('#mobDist').textContent = d < 1000 ? `${Math.round(d)} m` : `${G.num(d / 1852, 2)} mn`;
+  $('#mobBrg').textContent = `rumo ${Math.round(brg)}° ${N.dirName(brg)}${cog != null ? ' · seta relativa à proa' : ' · seta relativa ao norte'}`;
+  $('#mobArrow').style.transform = `rotate(${Math.round(cog != null ? brg - cog : brg)}deg)`;
+}
+
+function openSos() {
+  const f = rec.lastFix || S.lastPos;
+  const t = typeById(currentType());
+  const where = f ? `https://maps.apple.com/?ll=${f.lat.toFixed(6)},${f.lon.toFixed(6)}&q=SOS` : '(sem posição de GPS)';
+  const coords = f ? `${f.lat.toFixed(5)}, ${f.lon.toFixed(5)}` : '';
+  const msg = `🆘 SOS – preciso de ajuda. ${t.label}. Minha localização às ${G.fmtTime(Date.now())}: ${where}${coords ? ` (${coords}${f.acc ? `, ±${Math.round(f.acc)} m` : ''})` : ''}`;
+  const water = t.cat === 'water';
+  const m = $('#modal');
+  m.innerHTML = `<div class="sheet"><div class="sheet-msg"><b>🆘 SOS</b><br><small>O Trivect não envia nada sozinho: escolha para quem mandar a mensagem.</small></div>
+    <textarea id="sosText" class="text-in" rows="4">${h(msg)}</textarea>
+    <div class="sheet-btns">
+      <a class="btn primary" id="sosWa">Enviar pelo WhatsApp</a>
+      <a class="btn" id="sosSms">Enviar por SMS</a>
+      <button id="sosShare">Outro app…</button>
+    </div>
+    <p class="hint">Ligar agora:</p>
+    <div class="sos-calls">
+      ${water ? '<a class="btn danger" href="tel:185">185<small>Marinha · emergências no mar e em rios</small></a>' : ''}
+      <a class="btn danger" href="tel:193">193<small>Bombeiros</small></a>
+      <a class="btn danger" href="tel:192">192<small>SAMU</small></a>
+      <a class="btn danger" href="tel:190">190<small>Polícia</small></a>
+    </div>
+    ${water ? '<p class="hint">Se o 185 não completar na sua região, ligue 193.</p>' : ''}
+    <div class="sheet-btns"><button id="sosClose">Fechar</button></div></div>`;
+  m.hidden = false;
+  const txt = () => $('#sosText').value;
+  const upd = () => { $('#sosWa').href = `https://wa.me/?text=${encodeURIComponent(txt())}`; $('#sosSms').href = `sms:&body=${encodeURIComponent(txt())}`; };
+  upd(); $('#sosText').oninput = upd;
+  $('#sosShare').onclick = () => { if (navigator.share) navigator.share({ text: txt() }).catch(() => {}); else toast('Copie o texto e envie pelo app que preferir.'); };
+  $('#sosClose').onclick = () => { m.hidden = true; m.innerHTML = ''; };
+}
+
+// Avisos de pôr do sol (a cada minuto)
+function checkSunset() {
+  const now = Date.now();
+  if (now - lastSunCheck < 60000 || rec.state !== 'recording') return;
+  lastSunCheck = now;
+  const f = rec.lastFix;
+  if (!f) return;
+  const st = N.sunTimes(new Date(now), f.lat, f.lon);
+  if (!st || now > st.sunset + 3600e3) return;
+  const left = st.sunset - now;
+  const say = (key, text) => { if (sunWarned[key]) return; sunWarned[key] = true; voice.beep(1); if (S.voice) voice.say(text); toast(text, null, 8000); };
+  // com rota: compara a hora prevista de chegada com o pôr do sol
+  if (nav && navInfo && !navInfo.done && rec.activeMs > 300e3 && rec.dist > 200) {
+    const v = rec.dist / (rec.activeMs / 1000);
+    const eta = now + (navInfo.remaining / v) * 1000;
+    if (eta > st.sunset - 10 * 60e3) say('eta', `No ritmo atual você termina por volta das ${G.fmtTime(eta)}, e o pôr do sol é às ${G.fmtTime(st.sunset)}. Considere voltar.`);
+  }
+  if (left > 0 && left <= 45 * 60e3) say('45', `O sol se põe às ${G.fmtTime(st.sunset)}, daqui a ${Math.round(left / 60e3)} minutos.`);
+  if (left > 0 && left <= 15 * 60e3) say('15', `Faltam ${Math.round(left / 60e3)} minutos para o pôr do sol.`);
+}
+
 // ---------- Modo bolso ----------
 function openPocket() { $('#pocket').hidden = false; rec.lock(); updatePocket(); }
 function updatePocket() {
@@ -713,6 +923,7 @@ function updatePocket() {
   $('#pkDist').textContent = `${d} ${du}`;
   let st = rec.state === 'paused' ? 'pausado' : rec.autoPaused ? 'pausa automática' : rec.weak ? 'sinal fraco' : '';
   if (nav && navInfo) st += (st ? ' · ' : '') + (navInfo.off ? 'FORA DA ROTA' : `faltam ${distText(rec.type, navInfo.remaining).join(' ')}`);
+  if (rec.mob && rec.lastFix) st = `🛟 HOMEM AO MAR · ${Math.round(G.dist(rec.lastFix, rec.mob))} m · rumo ${Math.round(N.bearing(rec.lastFix, rec.mob))}°` + (st ? ' · ' + st : '');
   $('#pkState').textContent = st;
 }
 (function setupPocketHold() {
@@ -827,6 +1038,32 @@ async function reviewActivity(act, manual = false) {
       close(id);
     };
   });
+}
+
+// Na água: sugere o tipo certo (remada, vela ou motor) e aplica o que foi confirmado ao vivo
+async function reviewWater(act, manual = false) {
+  const changes = (act.typeChanges || []).filter((c) => c.type !== act.type);
+  if (changes.length && !manual) {
+    const parts = partsFromChanges(act);
+    if (parts.length > 1) {
+      const r = await ask(`Durante a gravação você confirmou ${parts.length} trechos: ${parts.map((p) => typeById(p.type).label.toLowerCase()).join(', ')}. Dividir em ${parts.length} atividades?`,
+        [{ label: 'Dividir', value: 'split', cls: 'primary' }, { label: 'Manter como uma só', value: null }]);
+      if (r === 'split') return splitActivity(act, parts);
+      return null;
+    }
+  }
+  const w = N.analyzeWater(act.points);
+  if (!w) { if (manual) toast('Atividade curta demais para identificar.'); return null; }
+  const cur = act.type;
+  const fits = w.kind === 'motor' ? ['motor', 'jetski'].includes(cur) : w.kind === 'remada' ? PADDLE.includes(cur) : SAIL.includes(cur);
+  if (fits) { if (manual) toast(`Confere: parece mesmo ${typeById(cur).label.toLowerCase()} (${w.why}).`, null, 5000); return null; }
+  const target = w.kind === 'motor' ? 'motor' : w.kind === 'remada' ? 'caiaque' : 'vela';
+  const r = await ask(`Pelos dados, isto parece <b>${h(typeById(target).label.toLowerCase())}</b>: ${h(w.why)}. Você gravou como ${h(typeById(cur).label.toLowerCase())}.`, [
+    ...(w.kind === 'remada' ? PADDLE : w.kind === 'vela' ? SAIL : ['motor', 'jetski']).map((t2, i) => ({ label: `Mudar para ${typeById(t2).label.toLowerCase()}`, value: t2, cls: i === 0 ? 'primary' : '' })),
+    { label: 'Manter como gravei', value: null }]);
+  if (!r) return null;
+  act.type = r; summarize(act); await db.saveActivity(act);
+  return act.id;
 }
 
 async function splitActivity(act, parts) {
@@ -1134,6 +1371,7 @@ async function renderDetail() {
     ${hrHint}${bioInfo}${zonesHtml}${lapsHtml}
     ${bestRows ? `<h3>Melhores marcas nesta atividade</h3><table class="splits"><tbody>${bestRows}</tbody></table>` : ''}
     ${segHtml}
+    ${t.cat === 'water' && !noTrack ? '<div id="waterBox"></div>' : ''}
     ${splitsRows ? `<h3>Parciais (${t.dist === 'mn' ? 'milha náutica' : 'km'})</h3>
       <table class="splits"><thead><tr><th>${t.dist === 'mn' ? 'mn' : 'km'}</th><th>Tempo</th><th>${t.speed === 'pace' ? 'Ritmo' : 'Velocidade'}</th></tr></thead><tbody>${splitsRows}</tbody></table>` : ''}
     <h3>Ações</h3>
@@ -1145,12 +1383,14 @@ async function renderDetail() {
       <button id="dRoute" class="ghost" ${noTrack ? 'disabled' : ''}>🧭 Salvar como rota</button>
       <button id="dSeg" class="ghost" ${s.hasTime && !noTrack ? '' : 'disabled'}>⏱ Criar segmento</button>
       <button id="dGpx" class="ghost" ${noTrack ? 'disabled' : ''}>⬇ Exportar GPX</button>
+      <button id="dReplay" class="ghost" ${noTrack || !s.hasTime ? 'disabled' : ''}>▶ Replay</button>
+      ${t.cat === 'water' && !noTrack ? '<button id="dWaterId" class="ghost">🔍 Identificar tipo</button>' : ''}
       <button id="dDel" class="danger">Excluir</button>
     </div>`;
 
   if (detailMap) { detailMap.remove(); detailMap = null; }
   if (!noTrack) {
-    detailMap = makeMap($('#detailMap'));
+    detailMap = makeMap($('#detailMap'), { nautical: t.cat === 'water' });
     const line = L.polyline(segmentsOf(a.points), { color: '#ff6b35', weight: 5 }).addTo(detailMap);
     L.circleMarker(ll(a.points[0]), { radius: 7, color: '#fff', weight: 2, fillColor: '#2ecc71', fillOpacity: 1 }).addTo(detailMap).bindTooltip('Início');
     L.circleMarker(ll(a.points.at(-1)), { radius: 7, color: '#fff', weight: 2, fillColor: '#e74c3c', fillOpacity: 1 }).addTo(detailMap).bindTooltip('Fim');
@@ -1179,6 +1419,9 @@ async function renderDetail() {
   $('#dBio').onchange = async (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importBioInto(f, a); };
   $('#dBioHelp').onclick = stravaHelp;
   $('#dAnalyze').onclick = async () => { const id = await reviewActivity(a, true); if (id) openDetail(id); };
+  $('#dReplay').onclick = () => openReplay(a);
+  if ($('#dWaterId')) $('#dWaterId').onclick = async () => { const id = await reviewWater(a, true); if (id) openDetail(id); };
+  if ($('#waterBox')) renderWater(a);
   $('#dDel').onclick = async () => {
     const extra = detailMarkers.length ? ` As ${detailMarkers.length} fotos/pontos desta atividade também serão excluídos.` : '';
     const ok = await ask(`Excluir “${h(a.name)}”?${extra} Não dá para desfazer.`, [{ label: 'Excluir', value: true, cls: 'danger' }, { label: 'Cancelar', value: false }]);
@@ -1273,6 +1516,132 @@ function drawChart(cv, xs, ys, color, unit, xUnit, hl) {
   c.fillText('0', L0, H - 5);
   const endLabel = `${G.num(xMax, 1)} ${xUnit}`;
   c.fillText(endLabel, W - R0 - c.measureText(endLabel).width, H - 5);
+}
+
+
+// ======================================================================
+// NA ÁGUA: vento, cambadas, jibes, VMG, remada e replay
+// ======================================================================
+let maneuverLayer = null;
+async function ensureWind(a) {
+  if (a.wind && a.wind.length) return a.wind;
+  const mid = a.points[Math.floor(a.points.length / 2)];
+  a.wind = await N.fetchWind(mid.lat, mid.lon, a.start - 3600e3, (a.end || a.start) + 3600e3);
+  await db.saveActivity(a);
+  return a.wind;
+}
+
+async function renderWater(a) {
+  const box = $('#waterBox');
+  if (!box) return;
+  const isSail = SAIL.includes(a.type), isPaddle = PADDLE.includes(a.type);
+  const stat = (label, val) => `<div class="stat"><small>${label}</small><b>${val}</b></div>`;
+  let html = '';
+  if (isPaddle) {
+    const ps = N.paddleStats(a.points);
+    if (ps) html += `<h3>Remada</h3><div class="stats-grid">
+      ${stat('Ritmo típico', ps.pace500 ? `${G.fmtDur(ps.pace500)} /500 m` : '—')}
+      ${stat('Remadas por minuto', ps.spm ? Math.round(ps.spm) : '—')}
+      ${stat('Distância por remada', ps.dps ? `${G.num(ps.dps, 1)} m` : '—')}</div>
+      ${ps.spm ? '' : '<p class="hint">Remadas por minuto vêm do acelerômetro do iPhone, preso ao corpo ou ao colete. Também entram pela cadência de um arquivo do Strava.</p>'}`;
+  }
+  box.innerHTML = html + (isSail || a.type === 'motor' || a.type === 'jetski' ? '<h3>Vento</h3><p class="hint" id="windHint">Buscando o vento daquele horário…</p>' : '');
+  if (!(isSail || a.type === 'motor' || a.type === 'jetski')) return;
+  let wind;
+  try { wind = await ensureWind(a); } catch (e) { $('#windHint').textContent = 'Sem internet para buscar o vento desta atividade. Abra de novo quando estiver online.'; return; }
+  if (!$('#waterBox') || detailAct.id !== a.id) return;
+  const w = N.windAt(wind, a.start + ((a.end || a.start) - a.start) / 2);
+  const spds = wind.filter((x) => x.t >= a.start - 3600e3 && x.t <= (a.end || a.start) + 3600e3);
+  const gust = spds.length ? Math.max(...spds.map((x) => x.gust || 0)) : null;
+  let out = `<div class="stats-grid">
+    ${stat('Vento médio', w ? `${Math.round(w.spd)} nós de ${N.dirName(w.dir)} (${Math.round(w.dir)}°)` : '—')}
+    ${stat('Rajada máxima', gust ? `${Math.round(gust)} nós` : '—')}</div>`;
+  if (isSail) {
+    const man = N.maneuvers(a.points, wind);
+    const ss = N.sailStats(a.points, wind);
+    const tk = man.filter((m) => m.kind === 'cambada'), jb = man.filter((m) => m.kind === 'jibe'), cv = man.filter((m) => m.kind === 'curva');
+    const avgLoss = (arr) => { const v = arr.map((m) => m.lossPct).filter((x) => x != null); return v.length ? Math.round(v.reduce((q, x) => q + x, 0) / v.length) : null; };
+    out += `<div class="stats-grid" style="margin-top:8px">
+      ${stat('Cambadas', `${tk.length}${avgLoss(tk) != null ? ` <small>(perde ${avgLoss(tk)}% da velocidade)</small>` : ''}`)}
+      ${stat('Jibes', `${jb.length}${avgLoss(jb) != null ? ` <small>(perde ${avgLoss(jb)}%)</small>` : ''}`)}
+      ${ss && ss.vmgUp != null ? stat('VMG contra o vento', `${G.num(ss.vmgUp * N.KN, 1)} nós`) : ''}
+      ${ss && ss.twaUp != null ? stat('Ângulo médio ao vento', `${Math.round(ss.twaUp)}°`) : ''}
+      ${ss && ss.vmgDown != null ? stat('VMG a favor do vento', `${G.num(ss.vmgDown * N.KN, 1)} nós`) : ''}
+      ${ss ? stat('Amuras', `${Math.round(ss.pctStb * 100)}% boreste · ${Math.round(ss.pctPort * 100)}% bombordo`) : ''}
+      ${ss ? stat('Pontos de vela', `${Math.round(ss.pctUp * 100)}% contravento · ${Math.round(ss.pctReach * 100)}% través · ${Math.round(ss.pctDown * 100)}% popa`) : ''}
+    </div>
+    ${man.length ? `<table class="splits" style="margin-top:8px"><thead><tr><th>Hora</th><th>Manobra</th><th>Rumo</th><th>Perda</th></tr></thead><tbody>${man.map((m) =>
+      `<tr><td>${G.fmtTime(m.t)}</td><td>${m.kind === 'cambada' ? '↺ Cambada' : m.kind === 'jibe' ? '↻ Jibe' : '↷ Mudança de rumo'}</td><td>${m.from}° → ${m.to}°</td><td>${m.lossPct != null ? m.lossPct + '%' : ''}</td></tr>`).join('')}</tbody></table>` : '<p class="hint">Nenhuma cambada ou jibe detectada.</p>'}
+    <p class="hint">Vento do modelo Open-Meteo para o local e o horário (10 m de altura, resolução de alguns km): perto da costa o vento real pode variar. Cambada = a proa passa pelo vento; jibe = a popa passa pelo vento.</p>`;
+    if (detailMap) {
+      if (maneuverLayer) maneuverLayer.remove();
+      maneuverLayer = L.layerGroup().addTo(detailMap);
+      for (const m of man) {
+        const ic = m.kind === 'cambada' ? '↺' : m.kind === 'jibe' ? '↻' : '↷';
+        L.marker([m.lat, m.lon], { icon: L.divIcon({ html: `<div class="mnv ${m.kind}">${ic}</div>`, className: 'mk-wrap', iconSize: [26, 26], iconAnchor: [13, 13] }) })
+          .addTo(maneuverLayer).bindTooltip(`${m.kind === 'cambada' ? 'Cambada' : m.kind === 'jibe' ? 'Jibe' : 'Mudança de rumo'} · ${G.fmtTime(m.t)}`);
+      }
+      if (w) addWindBadge(detailMap, w);
+    }
+  }
+  box.innerHTML = html + '<h3>Vento</h3>' + out;
+}
+
+function addWindBadge(map, w) {
+  const C = L.Control.extend({ onAdd() { const d = L.DomUtil.create('div', 'wind-badge'); d.innerHTML = `<span class="warrow" style="transform:rotate(${Math.round(w.dir + 180)}deg)">↑</span><b>${Math.round(w.spd)}</b><small>nós ${N.dirName(w.dir)}</small>`; return d; } });
+  new C({ position: 'topleft' }).addTo(map);
+}
+
+// Replay animado da atividade
+function openReplay(a) {
+  const pts = a.points;
+  if (pts.length < 2 || pts[0].t == null) return;
+  const water = typeById(a.type).cat === 'water';
+  const f = openFull(`<div class="full-head"><b>▶ Replay · ${h(a.name)}</b><small id="rpInfo"></small></div>
+    <div id="rpMap" class="full-map"></div>
+    <div class="rp-ctl">
+      <input id="rpSlider" type="range" min="0" max="1000" value="0">
+      <div class="rp-btns"><button id="rpPlay" class="primary">▶</button>
+        <select id="rpSpeed"><option value="10">10×</option><option value="30" selected>30×</option><option value="60">60×</option><option value="120">120×</option></select>
+        <span id="rpClock" class="rp-clock">0:00</span><button id="rpClose" class="ghost">Fechar</button></div>
+    </div>`);
+  const m = makeMap($('#rpMap'), { nautical: water });
+  const base = L.polyline(segmentsOf(pts), { color: '#888', weight: 3, opacity: 0.6 }).addTo(m);
+  const trail = L.polyline([], { color: '#ff6b35', weight: 5 }).addTo(m);
+  const boat = L.marker(ll(pts[0]), { icon: L.divIcon({ html: `<div class="boat" id="rpBoat">${water ? '▲' : '●'}</div>`, className: 'mk-wrap', iconSize: [30, 30], iconAnchor: [15, 15] }) }).addTo(m);
+  setTimeout(() => { m.invalidateSize(); m.fitBounds(base.getBounds(), { padding: [30, 30] }); }, 60);
+  const t0 = pts[0].t, T = pts.at(-1).t - t0;
+  const cog = N.cogSeries(pts), v = D.speeds(pts);
+  if (a.wind && water) addWindBadge(m, N.windAt(a.wind, t0 + T / 2));
+  let vt = 0, playing = false, last = 0, raf = 0, idx = 0;
+  const findIdx = (t) => { let lo = 0, hi = pts.length - 1; while (hi - lo > 1) { const mid = (lo + hi) >> 1; if (pts[mid].t - t0 <= t) lo = mid; else hi = mid; } return lo; };
+  const draw = () => {
+    idx = findIdx(vt);
+    const p = pts[idx], q = pts[Math.min(idx + 1, pts.length - 1)];
+    const fr = q.t > p.t ? Math.min(1, (vt - (p.t - t0)) / (q.t - p.t)) : 0;
+    const pos = [p.lat + (q.lat - p.lat) * fr, p.lon + (q.lon - p.lon) * fr];
+    boat.setLatLng(pos);
+    trail.setLatLngs(pts.slice(0, idx + 1).map(ll).concat([pos]));
+    const el = document.getElementById('rpBoat');
+    if (el && cog[idx] != null) el.style.transform = `rotate(${Math.round(cog[idx])}deg)`;
+    $('#rpSlider').value = Math.round((vt / T) * 1000);
+    $('#rpClock').textContent = `${G.fmtTime(t0 + vt)} · ${G.fmtDur(vt / 1000)}`;
+    const w = a.wind ? N.windAt(a.wind, t0 + vt) : null;
+    const twa = w && cog[idx] != null ? Math.round(N.angDiff(w.dir, cog[idx])) : null;
+    $('#rpInfo').textContent = `${speedText(a.type, v[idx]).join(' ')}${cog[idx] != null ? ` · rumo ${Math.round(cog[idx])}°` : ''}${twa != null ? ` · ${Math.abs(twa)}° do vento (${twa > 0 ? 'boreste' : 'bombordo'})` : ''}`;
+  };
+  const loop = (ts) => {
+    if (!playing) return;
+    const dt = last ? ts - last : 0; last = ts;
+    vt = Math.min(T, vt + dt * +$('#rpSpeed').value);
+    draw();
+    if (vt >= T) { playing = false; $('#rpPlay').textContent = '▶'; return; }
+    raf = requestAnimationFrame(loop);
+  };
+  $('#rpPlay').onclick = () => { playing = !playing; $('#rpPlay').textContent = playing ? '⏸' : '▶'; if (playing) { if (vt >= T) vt = 0; last = 0; raf = requestAnimationFrame(loop); } };
+  $('#rpSlider').oninput = (e) => { vt = (+e.target.value / 1000) * T; draw(); };
+  $('#rpClose').onclick = () => { playing = false; cancelAnimationFrame(raf); m.remove(); f.close(); };
+  draw();
 }
 
 // ---------- Criar segmento ----------

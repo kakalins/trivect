@@ -1,6 +1,6 @@
 // Service worker do Trivect: deixa o app abrir sem internet e guarda os mapas já vistos.
 // Ao publicar uma versão nova, mude VERSION.
-const VERSION = 'trivect-v0.3.2';
+const VERSION = 'trivect-v0.4.0';
 const TILE_CACHE = 'trivect-tiles-v1';
 const TILE_MAX = 5000;
 
@@ -8,7 +8,7 @@ const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/db.js', 'js/geo.js', 'js/recorder.js', 'js/types.js', 'js/voice.js',
   'js/photos.js', 'js/routes.js', 'js/analysis.js',
-  'js/health.js', 'js/detect.js', 'js/askvoice.js', 'js/healthexport.js', 'js/guide.js', 'js/bioimport.js',
+  'js/health.js', 'js/detect.js', 'js/askvoice.js', 'js/healthexport.js', 'js/guide.js', 'js/bioimport.js', 'js/nautical.js',
   'vendor/fflate/fflate.js',
   'vendor/exifr/exifr.js', 'vendor/pannellum/pannellum.js', 'vendor/pannellum/pannellum.css',
   'vendor/leaflet/leaflet.js', 'vendor/leaflet/leaflet.css',
@@ -29,7 +29,7 @@ self.addEventListener('activate', (e) => {
 
 self.addEventListener('message', (e) => { if (e.data === 'skipWaiting') self.skipWaiting(); });
 
-const isTile = (u) => /(^|\.)tile\.openstreetmap\.org$|(^|\.)tile\.opentopomap\.org$|(^|\.)arcgisonline\.com$/.test(u.hostname);
+const isTile = (u) => /(^|\.)tile\.openstreetmap\.org$|(^|\.)tile\.opentopomap\.org$|(^|\.)arcgisonline\.com$|(^|\.)openseamap\.org$/.test(u.hostname);
 
 self.addEventListener('fetch', (e) => {
   const req = e.request;
