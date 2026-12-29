@@ -14,8 +14,9 @@ import { importHealthExport } from './healthexport.js';
 import { guideHtml } from './guide.js';
 import { parseBioFile, bestMatch, toTrackPoints } from './bioimport.js';
 import * as N from './nautical.js';
+import * as V from './video3d.js';
 
-const VERSION = '0.4.0';
+const VERSION = '0.5.0';
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -259,7 +260,7 @@ async function addPhotos(files, act) {
       placed = 'manual';
     }
     const m = { id: db.uid('m'), actId: act ? act.id : null, kind: prep.is360 ? 'foto360' : 'foto', lat: pos.lat, lon: pos.lon,
-      placed, t: prep.t || prep.tFile || Date.now(), note: '', blob: prep.blob, thumb: prep.thumb, w: prep.w, h: prep.h, is360: prep.is360 };
+      placed, t: prep.t || prep.tFile || Date.now(), note: '', title: prep.title || null, giro: !!prep.giro, blob: prep.blob, thumb: prep.thumb, w: prep.w, h: prep.h, is360: prep.is360 };
     await db.put('markers', m);
     n++; how[placed]++;
   }
@@ -273,6 +274,42 @@ async function addPhotos(files, act) {
   return n;
 }
 
+// Importação em lote (item 64): cada foto vai sozinha para a atividade do seu horário
+async function importPhotosAuto(files) {
+  const list = await db.listSummaries();
+  const acts = new Map();
+  let n = 0, loose = 0;
+  const how = { exif: 0, time: 0, manual: 0 };
+  for (const [k, file] of files.entries()) {
+    toast(`Lendo foto ${k + 1} de ${files.length}…`, null, 20000);
+    let prep;
+    try { prep = await P.prepare(file); } catch (e) { toast(`Não consegui abrir ${file.name}.`, null, 4000); continue; }
+    let act = null;
+    if (prep.t) {
+      const s = list.find((a) => prep.t >= a.start - 180e3 && prep.t <= (a.end || a.start) + 180e3);
+      if (s) act = acts.get(s.id) || await db.getActivity(s.id);
+      if (act) acts.set(act.id, act);
+    }
+    let pos = null, placed = null;
+    if (prep.lat != null) { pos = { lat: prep.lat, lon: prep.lon }; placed = 'exif'; }
+    else if (act) { const p = P.placeByTime(act.points, prep.t); if (p) { pos = p; placed = 'time'; } }
+    if (!pos) {
+      const tmp = URL.createObjectURL(prep.thumb);
+      $('#toast').hidden = true;
+      pos = await pickOnMap(`Onde foi tirada “${h(prep.title || file.name)}”?`, act ? act.points[Math.floor(act.points.length / 2)] : S.lastPos, tmp);
+      URL.revokeObjectURL(tmp);
+      if (!pos) continue;
+      placed = 'manual';
+    }
+    await db.put('markers', { id: db.uid('m'), actId: act ? act.id : null, kind: prep.is360 ? 'foto360' : 'foto', lat: pos.lat, lon: pos.lon, placed,
+      t: prep.t || prep.tFile || Date.now(), note: '', title: prep.title || null, giro: !!prep.giro, blob: prep.blob, thumb: prep.thumb, w: prep.w, h: prep.h, is360: prep.is360 });
+    n++; how[placed]++; if (!act) loose++;
+  }
+  const parts = [how.time && `${how.time} pelo horário no trajeto`, how.exif && `${how.exif} pelo GPS da foto`, how.manual && `${how.manual} marcada(s) no mapa`].filter(Boolean);
+  toast(n ? `${n} foto(s) importada(s)${acts.size ? `, em ${acts.size} atividade(s)` : ''}${loose ? ` (${loose} sem atividade, só no Mapa)` : ''}: ${parts.join(', ')}.` : 'Nenhuma foto importada.', null, 7000);
+  if (currentTab === 'list') renderList();
+}
+
 const PLACED = { exif: 'GPS da foto', time: 'horário na trilha', manual: 'marcado no mapa', gps: 'GPS do Trivect' };
 
 async function openMarker(m, onChange) {
@@ -280,17 +317,21 @@ async function openMarker(m, onChange) {
   let fullUrl = m.blob ? URL.createObjectURL(m.blob) : null;
   let pano = null;
   const f = openFull(`
-    <div class="full-head"><b>${k.icon} ${h(k.label)}</b><small>${G.fmtDate(m.t)} · ${G.fmtTime(m.t)} · local: ${h(PLACED[m.placed] || '—')}</small></div>
-    <div class="viewer">${m.is360 ? '<div id="pano" class="pano"></div>' : fullUrl ? `<img src="${fullUrl}" alt="">` : `<div class="big-emoji">${k.icon}</div>`}</div>
+    <div class="full-head"><b>${k.icon} ${h(m.title || k.label)}</b><small>${G.fmtDate(m.t)} · ${G.fmtTime(m.t)} · local: ${h(PLACED[m.placed] || '—')}${m.giro ? ' · Giro 360' : ''}</small></div>
+    <div class="viewer">${m.is360 ? '<div id="pano" class="pano"></div><div class="pano-ctl"><button id="mkZo" class="ghost">−</button><button id="mkZi" class="ghost">+</button></div>' : fullUrl ? `<img src="${fullUrl}" alt="">` : `<div class="big-emoji">${k.icon}</div>`}</div>
     <textarea id="mkNote" class="text-in" placeholder="Anotação">${h(m.note)}</textarea>
     <div class="full-foot wrap">
-      ${m.is360 ? '<button id="mkGyro" class="ghost">🧭 Giroscópio</button>' : ''}
+      ${m.is360 ? '<button id="mkGyro" class="ghost" aria-pressed="false">📱 Mover com o celular</button>' : ''}
       <button id="mkMove" class="ghost">📍 Mover</button>
       ${m.blob ? '<button id="mkShare" class="ghost">⬆ Compartilhar</button>' : ''}
       <button id="mkDel" class="danger">Excluir</button>
       <button id="mkClose" class="primary">Fechar</button>
     </div>`);
-  if (m.is360 && fullUrl) pano = P.openPano($('#pano'), fullUrl);
+  if (m.is360 && m.blob) {
+    try { pano = P.openPano($('#pano'), m.blob); pano.ready.catch(() => toast('Não foi possível abrir a foto 360.')); }
+    catch (e) { toast('Este aparelho não consegue mostrar fotos 360 (WebGL).'); }
+    if (pano) { $('#mkZi').onclick = () => pano.zoom(1.35); $('#mkZo').onclick = () => pano.zoom(1 / 1.35); }
+  }
   const close = async (changed) => {
     const note = $('#mkNote') ? $('#mkNote').value : m.note;
     if (note !== m.note) { m.note = note; await db.put('markers', m); changed = true; }
@@ -299,7 +340,7 @@ async function openMarker(m, onChange) {
     if (fullUrl) URL.revokeObjectURL(fullUrl);
     if (changed && onChange) onChange();
   };
-  if ($('#mkGyro')) $('#mkGyro').onclick = async () => { if (!(await pano.gyro())) toast('Giroscópio não permitido neste aparelho.'); };
+  if ($('#mkGyro')) $('#mkGyro').onclick = async () => { const on = pano && await pano.gyro(); $('#mkGyro').setAttribute('aria-pressed', !!on); $('#mkGyro').classList.toggle('on', !!on); if (!on && pano && !pano.gyroOn) { /* desligado ou negado */ } };
   $('#mkClose').onclick = () => close(false);
   if ($('#mkShare')) $('#mkShare').onclick = () => shareFile(m.blob, `trivect-${m.id}.jpg`, 'image/jpeg');
   $('#mkMove').onclick = async () => {
@@ -1187,7 +1228,7 @@ async function renderList() {
   const card = (label, r) => `<div class="sum"><small>${label}</small><b>${G.num(r.foot / 1000, 1)} km</b>
       <small>${r.water ? G.num(r.water / 1852, 1) + ' mn na água · ' : ''}${r.n} ativ. · ${G.fmtDur(r.time)}</small></div>`;
   let html = `<div class="sums">${card('Semana', sums.week)}${card('Mês', sums.month)}${card('Ano', sums.year)}</div>
-    <div class="row-btns"><label class="btn ghost">⬆ Importar GPX, TCX ou FIT (Strava)<input id="gpxIn" type="file" multiple hidden></label></div>`;
+    <div class="row-btns"><label class="btn ghost">⬆ Importar GPX, TCX ou FIT (Strava)<input id="gpxIn" type="file" multiple hidden></label><label class="btn ghost">📷 Importar fotos (Giro 360 e outras)<input id="photoIn" type="file" accept="image/*" multiple hidden></label></div>`;
   if (!list.length) html += '<p class="empty">Nenhuma atividade ainda. Grave a primeira na aba Gravar ou importe um GPX.</p>';
   let lastMonth = '';
   for (const a of list) {
@@ -1203,6 +1244,7 @@ async function renderList() {
   el.innerHTML = html;
   $$('.item', el).forEach((b) => (b.onclick = () => openDetail(b.dataset.id)));
   $('#gpxIn').onchange = (e) => importGPX([...e.target.files]);
+  $('#photoIn').onchange = (e) => { const f = [...e.target.files]; e.target.value = ''; if (f.length) importPhotosAuto(f); };
 }
 
 function guessType(g) {
@@ -1383,6 +1425,7 @@ async function renderDetail() {
       <button id="dRoute" class="ghost" ${noTrack ? 'disabled' : ''}>🧭 Salvar como rota</button>
       <button id="dSeg" class="ghost" ${s.hasTime && !noTrack ? '' : 'disabled'}>⏱ Criar segmento</button>
       <button id="dGpx" class="ghost" ${noTrack ? 'disabled' : ''}>⬇ Exportar GPX</button>
+      <button id="dVideo" class="primary" ${noTrack ? 'disabled' : ''}>🎬 Vídeo 3D</button>
       <button id="dReplay" class="ghost" ${noTrack || !s.hasTime ? 'disabled' : ''}>▶ Replay</button>
       ${t.cat === 'water' && !noTrack ? '<button id="dWaterId" class="ghost">🔍 Identificar tipo</button>' : ''}
       <button id="dDel" class="danger">Excluir</button>
@@ -1420,6 +1463,7 @@ async function renderDetail() {
   $('#dBioHelp').onclick = stravaHelp;
   $('#dAnalyze').onclick = async () => { const id = await reviewActivity(a, true); if (id) openDetail(id); };
   $('#dReplay').onclick = () => openReplay(a);
+  $('#dVideo').onclick = () => openVideo(a);
   if ($('#dWaterId')) $('#dWaterId').onclick = async () => { const id = await reviewWater(a, true); if (id) openDetail(id); };
   if ($('#waterBox')) renderWater(a);
   $('#dDel').onclick = async () => {
@@ -1642,6 +1686,77 @@ function openReplay(a) {
   $('#rpSlider').oninput = (e) => { vt = (+e.target.value / 1000) * T; draw(); };
   $('#rpClose').onclick = () => { playing = false; cancelAnimationFrame(raf); m.remove(); f.close(); };
   draw();
+}
+
+
+// ======================================================================
+// VÍDEO 3D (Fase 5)
+// ======================================================================
+async function openVideo(a) {
+  const marks = (await db.markersOf(a.id)).filter((m) => m.blob && m.lat != null);
+  const n360 = marks.filter((m) => m.is360).length;
+  let hr = [];
+  try { hr = (await H.hrForActivity(a, S)).samples.map((x) => ({ t: x.t, v: x.v })); } catch (e) { /* sem FC */ }
+  const opt = (id, label, items, def) => `<label class="row"><span>${label}</span><select id="${id}">${items.map(([v, l]) => `<option value="${v}" ${v === def ? 'selected' : ''}>${l}</option>`).join('')}</select></label>`;
+  const f = openFull(`<div class="full-head"><b>🎬 Vídeo 3D</b><small>${h(a.name)} · ${marks.length} foto(s), ${n360} em 360</small></div>
+    <div class="scroll-pad">
+      ${opt('vFmt', 'Formato', Object.entries(V.FORMATS).map(([k, v]) => [k, v[2]]), S.vFmt || 'v')}
+      ${opt('vSec', 'Duração do trajeto', [['15', '15 s'], ['30', '30 s'], ['45', '45 s'], ['60', '60 s']], String(S.vSec || 30))}
+      ${opt('vMap', 'Mapa', [['sat', 'Satélite'], ['topo', 'Topográfico'], ['ruas', 'Ruas']], S.vMap || 'sat')}
+      ${opt('vStops', 'Paradas nas fotos', [['all', 'Todas as fotos'], ['360', 'Só as fotos 360'], ['none', 'Nenhuma']], S.vStops || 'all')}
+      ${opt('vSpin', 'Volta da foto 360', [['4', '4 s'], ['6', '6 s'], ['8', '8 s'], ['10', '10 s']], String(S.vSpin || 6))}
+      <p class="hint">O vídeo é montado aqui no iPhone, quadro a quadro: leva de 1 a alguns minutos e precisa de internet para o mapa e o relevo. Deixe o Trivect aberto. ${hr.length ? '❤️ A frequência cardíaca aparece no painel.' : ''}</p>
+      <p class="hint">Música: adicione no próprio Instagram ao publicar.</p>
+      <canvas id="vPrev" class="vprev" hidden></canvas>
+      <div id="vBar" class="bar" hidden><div style="width:0%"></div></div><p class="hint center" id="vTxt"></p>
+      <video id="vOut" class="vout" controls playsinline hidden></video>
+    </div>
+    <div class="full-foot wrap" id="vFoot">
+      <button id="vStill" class="ghost">🖼 Imagem</button>
+      <button id="vGo" class="primary">🎬 Criar vídeo</button>
+      <button id="vClose" class="ghost">Fechar</button>
+    </div>`);
+  let ctl = null, result = null, url = null;
+  const read = () => {
+    S.vFmt = $('#vFmt').value; S.vSec = +$('#vSec').value; S.vMap = $('#vMap').value; S.vStops = $('#vStops').value; S.vSpin = +$('#vSpin').value; saveSettings();
+    const t = typeById(a.type);
+    return { format: S.vFmt, seconds: S.vSec, mapStyle: S.vMap, stops: S.vStops, spin: S.vSpin, hr, water: t.cat === 'water',
+      markers: marks, title: a.name, subtitle: `${t.icon} ${t.label} · ${G.fmtDate(a.start)}` };
+  };
+  const busy = (on) => { if (!$('#vGo')) return; $('#vGo').disabled = on; $('#vStill').disabled = on; $('#vClose').textContent = on ? 'Cancelar' : 'Fechar'; };
+  const done = (blob, kind) => {
+    result = blob; if (url) URL.revokeObjectURL(url); url = URL.createObjectURL(blob);
+    $('#vPrev').hidden = true; $('#vBar').hidden = true;
+    if (kind === 'video') { const v = $('#vOut'); v.src = url; v.hidden = false; v.play().catch(() => {}); }
+    else { $('#vOut').hidden = true; $('#vTxt').innerHTML = `<img src="${url}" class="vimg" alt="">`; }
+    $('#vFoot').innerHTML = `<button id="vShare" class="primary">⬆ Compartilhar (Instagram…)</button><button id="vAgain" class="ghost">Refazer</button><button id="vClose2" class="ghost">Fechar</button>`;
+    const name = `${safeName(a.name)}.${kind === 'video' ? 'mp4' : 'jpg'}`;
+    $('#vShare').onclick = () => shareFile(result, name, kind === 'video' ? 'video/mp4' : 'image/jpeg');
+    $('#vAgain').onclick = () => { if (url) URL.revokeObjectURL(url); f.close(); openVideo(a); };
+    $('#vClose2').onclick = () => { if (url) URL.revokeObjectURL(url); f.close(); };
+  };
+  const run = async (still) => {
+    const o = read();
+    ctl = new AbortController(); busy(true);
+    $('#vBar').hidden = false; $('#vPrev').hidden = still;
+    const [W, Hh] = V.FORMATS[o.format];
+    const pv = $('#vPrev'); pv.width = W / 4; pv.height = Hh / 4;
+    let wl = null; try { wl = await navigator.wakeLock?.request('screen'); } catch (e) { /* ignora */ }
+    try {
+      const r = await V.makeVideo(a, o, { signal: ctl.signal, still,
+        onProgress: (p, msg) => { $('#vBar').firstElementChild.style.width = `${Math.round(p * 100)}%`; $('#vTxt').textContent = `${msg} ${Math.round(p * 100)}%`; },
+        onFrame: (c) => pv.getContext('2d').drawImage(c, 0, 0, pv.width, pv.height) });
+      done(r.blob, still ? 'image' : 'video');
+      if (!still) toast(`Vídeo pronto: ${Math.round(r.seconds)} s.`, null, 4000);
+    } catch (e) {
+      $('#vBar').hidden = true; $('#vPrev').hidden = true;
+      $('#vTxt').textContent = e.message === 'cancelado' ? 'Cancelado.' : `Não foi possível: ${e.message}`;
+    } finally { busy(false); ctl = null; try { wl && wl.release(); } catch (e) { /* ignora */ } }
+  };
+  $('#vGo').onclick = () => run(false);
+  $('#vStill').onclick = () => run(true);
+  $('#vClose').onclick = () => { if (ctl) { ctl.abort(); return; } if (url) URL.revokeObjectURL(url); f.close(); };
+  if (!V.canEncode()) $('#vTxt').textContent = 'Atenção: este navegador não consegue gravar vídeo (precisa de iOS 16.4 ou mais novo). A imagem funciona.';
 }
 
 // ---------- Criar segmento ----------

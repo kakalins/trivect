@@ -302,3 +302,12 @@ label.btn.disabled { opacity: .4; pointer-events: none; }
 .rp-ctl { padding: 10px 14px; } .rp-ctl input { width: 100%; }
 .rp-btns { display: flex; gap: 8px; align-items: center; margin-top: 6px; } .rp-clock { flex: 1; text-align: center; font-variant-numeric: tabular-nums; color: var(--muted); }
 .mob-btns .ghost { color: #fff; border-color: #f5b5b5; }
+
+/* ---------- Fase 5: vídeo 3D e Giro 360 ---------- */
+.viewer { position: relative; }
+.pano { position: absolute; inset: 0; }
+.pano-ctl { position: absolute; right: 12px; bottom: 12px; display: flex; gap: 8px; z-index: 2; }
+.pano-ctl button { width: 46px; height: 46px; border-radius: 50%; background: rgba(255,255,255,.9); color: #1b1f22; font-size: 22px; padding: 0; }
+#mkGyro.on { background: #dbe64c; color: #1b1f22; border-color: #dbe64c; }
+.vprev { display: block; margin: 10px auto; max-width: 60%; max-height: 38vh; border-radius: 12px; background: #000; }
+.vout, .vimg { display: block; width: 100%; max-height: 55vh; border-radius: 12px; background: #000; margin: 10px 0; object-fit: contain; }

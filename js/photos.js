@@ -45,6 +45,15 @@ export async function readMeta(file) {
       if (m.UsePanoramaViewer === true || m.UsePanoramaViewer === 'True') out.pano = true;
     }
   } catch (e) { /* sem metadados */ }
+  // fotos do Giro 360: horário exato da captura e nome dados pelo Giro (XMP giro:Data / giro:Nome)
+  try {
+    const txt = new TextDecoder().decode(await file.slice(0, 262144).arrayBuffer());
+    const g = (k) => { const m = txt.match(new RegExp(k + '="([^"]*)"')); return m ? m[1].replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&amp;/g, '&') : null; };
+    const gd = +g('giro:Data');
+    if (gd > 1e12) { out.t = gd; out.giro = true; }
+    const gn = g('giro:Nome'); if (gn) { out.title = gn; out.giro = true; }
+    if (/GPano:ProjectionType="equirectangular"/.test(txt)) out.pano = true;
+  } catch (e) { /* ignora */ }
   return out;
 }
 
@@ -59,7 +68,7 @@ export async function prepare(file) {
   const thumb = await toBlob(bmp, w, h, THUMB, 0.75);
   if (bmp.close) bmp.close();
   if (!meta.t && file.lastModified) meta.tFile = file.lastModified;
-  return { ...meta, is360, blob: main.blob, w: main.w, h: main.h, thumb: thumb.blob, name: file.name };
+  return { ...meta, is360, blob: main.blob, w: main.w, h: main.h, thumb: thumb.blob, name: file.name, title: meta.title || null };
 }
 
 // Posição pelo horário: acha o ponto da trilha no momento em que a foto foi tirada
@@ -87,26 +96,16 @@ export const KINDS = {
   outro: { label: 'Outro', icon: '📍' },
 };
 
-// Visualizador 360 (Pannellum), com giroscópio opcional
-export function openPano(container, url) {
-  /* global pannellum */
-  const viewer = pannellum.viewer(container, {
-    type: 'equirectangular', panorama: url, autoLoad: true, showZoomCtrl: false,
-    showFullscreenCtrl: false, compass: false, hfov: 100, strings: { loadingLabel: 'Carregando…' },
-  });
+// Visualizador 360: o mesmo do Giro 360 (arrastar, pinçar e "Mover com o celular")
+export function openPano(container, blob) {
+  /* global GiroViewer */
+  const v = new GiroViewer(container);
+  const ready = v.load(blob);
   return {
-    viewer,
-    async gyro() {
-      try {
-        if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) {
-          const r = await DeviceOrientationEvent.requestPermission();
-          if (r !== 'granted') return false;
-        }
-        if (viewer.isOrientationActive && viewer.isOrientationActive()) viewer.stopOrientation();
-        else viewer.startOrientation();
-        return true;
-      } catch (e) { return false; }
-    },
-    destroy() { try { viewer.destroy(); } catch (e) { /* ignora */ } },
+    viewer: v, ready,
+    gyro() { return v.setGyro(!v.gyro).then((on) => on, () => false); },
+    get gyroOn() { return v.gyro === true; },
+    zoom(f) { v.zoom(f); },
+    destroy() { try { v.destroy(); } catch (e) { /* ignora */ } },
   };
 }

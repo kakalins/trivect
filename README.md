@@ -2,6 +2,16 @@
 
 PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem rede social, sem conta, sem servidor: todos os dados ficam no iPhone.
 
+## Fase 5 (0.5.0): vídeo 3D e integração com o Giro 360
+
+- **🎬 Vídeo 3D** de qualquer atividade com GPS (botão na tela da atividade): a câmera percorre o trajeto sobre o relevo 3D (satélite, topográfico ou ruas), com a linha do caminho crescendo e um painel com distância, tempo, altitude, perfil e FC (se houver)
+- **Formatos** 9:16 (Stories/Reels), 1:1 e 16:9; trajeto de 15, 30, 45 ou 60 s; abertura vendo o trajeto todo e final com o resumo
+- **Paradas nas fotos (itens 53 e 67):** ao chegar no ponto de uma foto 360, o mapa pausa, a foto aparece dando uma volta completa (4 a 10 s) e a câmera volta ao trajeto de onde parou; fotos comuns aparecem com zoom suave. Dá para escolher todas, só as 360 ou nenhuma
+- MP4 gerado no próprio iPhone (WebCodecs + mp4-muxer, como no Giro 360) e compartilhado pelo menu do iOS para o Instagram; também gera uma **imagem** do trajeto com as estatísticas
+- **Giro 360:** as fotos exportadas pelo Giro são reconhecidas como 360, com o nome e o horário exato da captura gravados pelo Giro, e posicionadas no ponto do trajeto daquele horário
+- **Importar fotos em lote** (aba Atividades): cada foto vai sozinha para a atividade do seu horário
+- Fotos 360 abertas com o **visualizador do Giro 360** (arrastar, pinçar, zoom e "Mover com o celular")
+
 ## Fase 4 (0.4.0): esportes náuticos e segurança
 
 - **Previsão de vento e ondas** para as próximas 24 h no local (vento, rajadas, ondas, período, chuva), antes de sair
@@ -104,6 +114,6 @@ Ao subir uma versão nova, altere `VERSION` no `sw.js`. O app avisa "Nova versã
 2. ~~Navegação e análise~~ (pronta)
 3. ~~Biometria e detecção~~ (pronta)
 4. ~~Água~~ (pronta). Água: identificação de vela, remo e motor, cambadas e jibes, vento real, VMG, previsão marinha, OpenSeaMap, homem ao mar, cadência de remada e ritmo /500 m, replay
-5. Vídeo 3D para o Instagram (MP4 9:16, 1:1, 16:9)
+5. ~~Vídeo 3D para o Instagram~~ (pronta)
 
-Mapas © colaboradores do OpenStreetMap, OpenTopoMap (CC-BY-SA), Esri. Leaflet (BSD-2).
+Mapas © colaboradores do OpenStreetMap, OpenTopoMap (CC-BY-SA), Esri, OpenSeaMap. Relevo: Terrain Tiles (Mapzen/AWS). Leaflet (BSD-2), MapLibre GL JS (BSD-3), mp4-muxer (MIT), exifr (MIT), fflate (MIT). Visualizador 360 do Giro 360.
