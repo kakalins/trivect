@@ -15,8 +15,9 @@ import { guideHtml } from './guide.js';
 import { parseBioFile, bestMatch, toTrackPoints } from './bioimport.js';
 import * as N from './nautical.js';
 import * as V from './video3d.js';
+import * as W from './weather.js';
 
-const VERSION = '0.5.0';
+const VERSION = '0.5.1';
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -200,6 +201,7 @@ let currentTab = 'record';
 let backTo = 'list';
 const TITLES = { record: 'Trivect', list: 'Atividades', progress: 'Progresso', map: 'Mapa', settings: 'Ajustes' };
 function show(tab, title, back) {
+  if (tab !== 'record') stopPreWatch();
   $$('.view').forEach((v) => (v.hidden = true));
   $('#view-' + tab).hidden = false;
   const parent = tab === 'detail' ? (back || 'list') : tab === 'route' ? 'map' : tab;
@@ -391,35 +393,236 @@ function recMode() {
 }
 function renderIdleIfNeeded() { if (rec.state === 'idle') renderIdle(); }
 
+// ---------- Tela inicial: previsão + atividades ----------
+let preType = null; // atividade aberta antes de iniciar (null = tela inicial)
+let wxGen = 0;
 async function renderIdle() {
-  const btn = (t) => `<button class="type ${t.id === selType ? 'sel' : ''}" data-type="${t.id}">
-      <span class="ti">${t.icon}</span><span>${h(t.label)}</span></button>`;
-  const t = typeById(selType);
-  let routes = [];
-  try { routes = (await db.all('routes')).sort((a, b) => b.createdAt - a.createdAt); } catch (e) { /* ignora */ }
-  if (S.followRouteId && !routes.find((r) => r.id === S.followRouteId)) { S.followRouteId = null; saveSettings(); }
+  if (preType) return renderPre();
+  const card = (t) => `<button class="act-card" data-type="${t.id}"><span class="ti">${t.icon}</span><span>${h(t.label)}</span></button>`;
   $('#rec-idle').innerHTML = `
     <h3>Em terra</h3>
-    <div class="type-grid">${TYPES.filter((x) => x.cat === 'foot').map(btn).join('')}</div>
+    <button class="wx-card" id="wxLand"><div class="wx-loading">🌤 Carregando a previsão…</div></button>
+    <div class="act-grid">${TYPES.filter((x) => x.cat === 'foot').map(card).join('')}</div>
     <h3>Na água</h3>
-    <div class="type-grid">${TYPES.filter((x) => x.cat === 'water').map(btn).join('')}</div>
+    <button class="wx-card sea" id="wxSea"><div class="wx-loading">🌊 Carregando vento, ondas e maré…</div></button>
+    <div class="act-grid">${TYPES.filter((x) => x.cat === 'water').map(card).join('')}</div>
+    <button id="btnSosIdle" class="danger wide">🆘 SOS</button>
+    ${isStandalone() ? '' : '<p class="hint warn">Instale o Trivect na Tela de Início (Compartilhar → Adicionar à Tela de Início). Usando só no Safari, o iPhone pode apagar os dados salvos.</p>'}`;
+  $$('.act-card', $('#rec-idle')).forEach((b) => (b.onclick = () => { selType = b.dataset.type; S.lastType = selType; saveSettings(); preType = selType; renderPre(); }));
+  $('#btnSosIdle').onclick = openSos;
+  $('#wxLand').onclick = () => showLandWeather();
+  $('#wxSea').onclick = () => showSeaWeather();
+  fillWxCards();
+}
+
+// Local da previsão: o escolhido pelo usuário ou o do GPS
+async function wxPlace() {
+  if (S.wxPlace) return { ...S.wxPlace, chosen: true };
+  const p = await herePos();
+  if (!p) return null;
+  const name = await W.placeName(p.lat, p.lon).catch(() => null);
+  return { lat: p.lat, lon: p.lon, name: name || 'Sua localização', chosen: false };
+}
+const staleNote = (j) => (j && j.__stale ? ` · <span class="warn">sem internet, previsão de ${G.fmtTime(j.__stale)}</span>` : '');
+async function fillWxCards() {
+  const gen = ++wxGen;
+  const place = await wxPlace();
+  const land = $('#wxLand'), sea = $('#wxSea');
+  if (!land || gen !== wxGen) return;
+  if (!place) { land.innerHTML = sea.innerHTML = '<div class="wx-loading">📍 Permita a localização (ou toque para escolher um local) para ver a previsão.</div>'; return; }
+  const where = `${place.chosen ? '📌' : '📍'} ${h(place.name)}`;
+  W.landForecast(place.lat, place.lon).then((j) => {
+    if (gen !== wxGen || !$('#wxLand')) return;
+    const c = j.current, d = j.daily, [ic, tx] = W.wmo(c.weather_code);
+    const sunset = d.sunset && d.sunset[0] ? d.sunset[0].slice(11, 16) : '';
+    land.innerHTML = `<div class="wx-top"><span class="wx-where">${where}</span><span class="wx-more">›</span></div>
+      <div class="wx-main"><span class="wx-ic">${ic}</span><span class="wx-temp">${Math.round(c.temperature_2m)}°</span>
+        <span class="wx-desc">${tx}<small>sensação ${Math.round(c.apparent_temperature)}° · máx ${Math.round(d.temperature_2m_max[0])}° mín ${Math.round(d.temperature_2m_min[0])}°</small></span></div>
+      <div class="wx-row"><span>💧 ${d.precipitation_probability_max[0] ?? 0}%</span><span>💨 ${Math.round(c.wind_speed_10m)} km/h</span><span>☀️ UV ${Math.round(d.uv_index_max[0] ?? 0)}</span><span>🌇 ${sunset}</span></div>
+      <div class="wx-src">Open-Meteo${staleNote(j)}</div>`;
+  }).catch(() => { if ($('#wxLand')) land.innerHTML = '<div class="wx-loading">Sem internet para a previsão. Toque para tentar de novo.</div>'; });
+  W.seaForecast(place.lat, place.lon).then(({ w, m }) => {
+    if (gen !== wxGen || !$('#wxSea')) return;
+    const c = w.current;
+    const mi = m ? W.nowIndex(m.hourly.time, m.utc_offset_seconds) : 0;
+    const tides = m ? W.tideEvents(m.hourly.time, m.hourly.sea_level_height_msl).filter((e) => e.time >= m.hourly.time[mi]) : [];
+    const next = tides[0];
+    const wave = m && m.current ? m.current.wave_height : null;
+    const sst = m && m.current ? m.current.sea_surface_temperature : null;
+    sea.innerHTML = `<div class="wx-top"><span class="wx-where">${where}</span><span class="wx-more">›</span></div>
+      <div class="wx-main"><span class="wx-ic">${arrow(c.wind_direction_10m + 180, 34)}</span><span class="wx-temp">${Math.round(c.wind_speed_10m)}<small> nós</small></span>
+        <span class="wx-desc">Vento de ${N.dirName(c.wind_direction_10m)}<small>rajadas de ${Math.round(c.wind_gusts_10m)} nós</small></span></div>
+      <div class="wx-row"><span>🌊 ${wave != null ? G.num(wave, 1) + ' m' : '—'}</span><span>${next ? `${next.kind === 'alta' ? '⬆' : '⬇'} maré ${next.kind} ${next.time.slice(11, 16)}` : 'maré —'}</span><span>🌡 água ${sst != null ? Math.round(sst) + '°' : '—'}</span></div>
+      <div class="wx-src">Open-Meteo${staleNote(w)}${m ? '' : ' · ondas e maré só perto do mar'}</div>`;
+  }).catch(() => { if ($('#wxSea')) sea.innerHTML = '<div class="wx-loading">Sem internet para vento e ondas. Toque para tentar de novo.</div>'; });
+}
+
+// Trocar o local da previsão: buscar pelo nome, marcar no mapa ou voltar ao GPS
+function choosePlace() {
+  return new Promise((res) => {
+    const m = $('#modal');
+    m.innerHTML = `<div class="sheet"><div class="sheet-msg"><b>Ver a previsão de outro local</b></div>
+      <input id="plQ" class="text-in" placeholder="Nome da praia, cidade, trilha…" autocomplete="off">
+      <div id="plRes" class="pl-res"></div>
+      <div class="sheet-btns"><button id="plMap">🗺 Escolher no mapa</button><button id="plGps">📍 Usar meu GPS</button><button id="plCancel">Cancelar</button></div></div>`;
+    m.hidden = false;
+    const done = (v) => { m.hidden = true; m.innerHTML = ''; res(v); };
+    let timer = null;
+    $('#plQ').oninput = (e) => {
+      clearTimeout(timer);
+      const q = e.target.value.trim();
+      if (q.length < 3) { $('#plRes').innerHTML = ''; return; }
+      timer = setTimeout(async () => {
+        try {
+          const r = await W.geocode(q);
+          $('#plRes').innerHTML = r.length ? r.map((x, i) => `<button data-i="${i}" class="pl-item"><b>${h(x.name)}</b><small>${h(x.sub)}</small></button>`).join('') : '<p class="hint">Nada encontrado. Tente outro nome ou escolha no mapa.</p>';
+          $$('.pl-item', m).forEach((b) => (b.onclick = () => done({ ...r[+b.dataset.i], name: `${r[+b.dataset.i].name}${r[+b.dataset.i].sub ? ', ' + r[+b.dataset.i].sub.split(',')[0] : ''}` })));
+        } catch (err) { $('#plRes').innerHTML = '<p class="hint warn">Sem internet para buscar.</p>'; }
+      }, 350);
+    };
+    $('#plGps').onclick = () => done('gps');
+    $('#plCancel').onclick = () => done(null);
+    $('#plMap').onclick = async () => {
+      m.hidden = true;
+      const p = await pickOnMap('Ver a previsão deste ponto', S.wxPlace || S.lastPos);
+      if (!p) return done(null);
+      const name = await W.placeName(p.lat, p.lon).catch(() => null);
+      done({ lat: p.lat, lon: p.lon, name: name || `${p.lat.toFixed(3)}, ${p.lon.toFixed(3)}` });
+    };
+    setTimeout(() => $('#plQ') && $('#plQ').focus(), 50);
+  });
+}
+async function changePlace(after) {
+  const r = await choosePlace();
+  if (!r) return;
+  S.wxPlace = r === 'gps' ? null : { name: r.name, lat: r.lat, lon: r.lon };
+  saveSettings();
+  if (rec.state === 'idle' && !preType) fillWxCards();
+  if (after) after();
+}
+
+async function showLandWeather() {
+  const place = await wxPlace();
+  if (!place) return changePlace(showLandWeather);
+  const f = openFull(`<div class="full-head"><b>🌤 Previsão do tempo</b><small>${place.chosen ? '📌' : '📍'} ${h(place.name)}</small></div>
+    <div class="scroll-pad" id="lwBody"><p class="hint">Carregando…</p></div>
+    <div class="full-foot"><button id="lwPlace" class="ghost">📍 Trocar local</button><button id="lwClose" class="primary">Fechar</button></div>`);
+  $('#lwClose').onclick = f.close;
+  $('#lwPlace').onclick = () => { f.close(); changePlace(showLandWeather); };
+  try {
+    const j = await W.landForecast(place.lat, place.lon);
+    const c = j.current, d = j.daily, H2 = j.hourly, i0 = W.nowIndex(H2.time, j.utc_offset_seconds);
+    const [ic, tx] = W.wmo(c.weather_code);
+    const days = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
+    $('#lwBody').innerHTML = `
+      <div class="wx-big"><span>${ic}</span><b>${Math.round(c.temperature_2m)}°</b><div>${tx}<small>sensação ${Math.round(c.apparent_temperature)}° · umidade ${c.relative_humidity_2m}% · vento ${Math.round(c.wind_speed_10m)} km/h ${N.dirName(c.wind_direction_10m)}, rajadas ${Math.round(c.wind_gusts_10m)}</small></div></div>
+      <h3>Próximas horas</h3>
+      <div class="hours">${H2.time.slice(i0, i0 + 24).map((t, k) => { const i = i0 + k, [hi] = W.wmo(H2.weather_code[i]);
+        return `<div class="hr"><small>${k ? t.slice(11, 13) + 'h' : 'agora'}</small><span>${hi}</span><b>${Math.round(H2.temperature_2m[i])}°</b><small class="rain">${H2.precipitation_probability[i] ?? 0}%</small></div>`; }).join('')}</div>
+      <h3>Próximos dias</h3>
+      ${d.time.map((t, i) => { const [di, dt] = W.wmo(d.weather_code[i]); const dd = new Date(t + 'T12:00');
+        return `<div class="day"><span class="dn">${i === 0 ? 'hoje' : days[dd.getDay()]}</span><span class="di" title="${dt}">${di}</span><span class="dr">💧 ${d.precipitation_probability_max[i] ?? 0}%</span><span class="dt"><small>${Math.round(d.temperature_2m_min[i])}°</small> ${Math.round(d.temperature_2m_max[i])}°</span></div>`; }).join('')}
+      <p class="hint">☀️ Nascer ${d.sunrise[0].slice(11, 16)} · pôr do sol ${d.sunset[0].slice(11, 16)} · UV máximo ${Math.round(d.uv_index_max[0] ?? 0)}</p>
+      <p class="hint">Fonte: Open-Meteo${staleNote(j)}</p>`;
+  } catch (e) { $('#lwBody').innerHTML = '<p class="hint warn">Não foi possível carregar a previsão. Verifique a internet.</p>'; }
+}
+
+async function showSeaWeather() {
+  const place = await wxPlace();
+  if (!place) return changePlace(showSeaWeather);
+  const f = openFull(`<div class="full-head"><b>🌊 Vento, ondas e maré</b><small>${place.chosen ? '📌' : '📍'} ${h(place.name)}</small></div>
+    <div class="scroll-pad" id="swBody"><p class="hint">Carregando…</p></div>
+    <div class="full-foot"><button id="swPlace" class="ghost">📍 Trocar local</button><button id="swClose" class="primary">Fechar</button></div>`);
+  $('#swClose').onclick = f.close;
+  $('#swPlace').onclick = () => { f.close(); changePlace(showSeaWeather); };
+  try {
+    const { w, m } = await W.seaForecast(place.lat, place.lon);
+    const c = w.current, Hw = w.hourly, i0 = W.nowIndex(Hw.time, w.utc_offset_seconds);
+    const Hm = m && m.hourly, j0 = m ? W.nowIndex(Hm.time, m.utc_offset_seconds) : 0;
+    const tides = m ? W.tideEvents(Hm.time, Hm.sea_level_height_msl).filter((e) => e.time >= Hm.time[j0]).slice(0, 6) : [];
+    const hasTide = m && Hm.sea_level_height_msl.some((x) => x != null);
+    const mAt = (t) => (m ? Hm.time.indexOf(t) : -1);
+    $('#swBody').innerHTML = `
+      <div class="wx-big"><span>${arrow(c.wind_direction_10m + 180, 44)}</span><b>${Math.round(c.wind_speed_10m)}<small> nós</small></b><div>Vento de ${N.dirName(c.wind_direction_10m)} (${Math.round(c.wind_direction_10m)}°)<small>rajadas de ${Math.round(c.wind_gusts_10m)} nós${m && m.current ? ` · ondas ${G.num(m.current.wave_height, 1)} m a cada ${Math.round(m.current.wave_period)} s · água ${Math.round(m.current.sea_surface_temperature)}°` : ''}</small></div></div>
+      ${hasTide ? `<h3>Maré (estimativa)</h3><canvas id="tideChart" class="chart"></canvas>
+        <div class="tides">${tides.map((e) => `<div class="tide ${e.kind}"><b>${e.kind === 'alta' ? '⬆ Alta' : '⬇ Baixa'}</b><span>${e.time.slice(8, 10)}/${e.time.slice(5, 7)} ${e.time.slice(11, 16)}</span><small>${G.num(e.h, 2)} m</small></div>`).join('')}</div>
+        <p class="hint">Estimativa de modelo global, de hora em hora: não serve para navegação nem para passar em canais e barras rasas. Confira a tábua de marés oficial da Marinha (DHN) para o seu porto.</p>` : ''}
+      <h3>Próximas horas</h3>
+      <table class="splits fc"><thead><tr><th>Hora</th><th>Vento</th><th>Rajada</th><th>Ondas</th><th>Chuva</th></tr></thead><tbody>${Hw.time.slice(i0, i0 + 36).map((t, k) => { const i = i0 + k, q = mAt(t);
+        return `<tr class="${Hw.wind_gusts_10m[i] >= 25 ? 'strong' : ''}"><td>${k ? t.slice(11, 16) : 'agora'}</td><td>${arrow(Hw.wind_direction_10m[i] + 180)} ${Math.round(Hw.wind_speed_10m[i])} <small>${N.dirName(Hw.wind_direction_10m[i])}</small></td><td>${Math.round(Hw.wind_gusts_10m[i])}</td>
+          <td>${q >= 0 && Hm.wave_height[q] != null ? `${G.num(Hm.wave_height[q], 1)} m <small>${Math.round(Hm.wave_period[q] || 0)} s</small>` : '—'}</td><td>${Hw.precipitation_probability[i] ?? 0}%</td></tr>`; }).join('')}</tbody></table>
+      <p class="hint">A seta mostra para onde o vento sopra; a sigla, de onde ele vem. Linhas em destaque: rajadas de 25 nós ou mais. Pôr do sol hoje às ${w.daily.sunset[0].slice(11, 16)}. Confira sempre os avisos da Marinha antes de sair. Fonte: Open-Meteo${staleNote(w)}.</p>`;
+    if (hasTide) {
+      const xs = [], ys = [];
+      for (let k = 0; k < 48 && j0 + k < Hm.time.length; k++) { xs.push(k); ys.push(Hm.sea_level_height_msl[j0 + k]); }
+      drawChart($('#tideChart'), xs, ys, '#1e90ff', 'm', 'h');
+    }
+  } catch (e) { $('#swBody').innerHTML = '<p class="hint warn">Não foi possível carregar a previsão. Verifique a internet.</p>'; }
+}
+
+// ---------- Tela da atividade (antes de iniciar) ----------
+let preWatch = null;
+function stopPreWatch() { if (preWatch != null && navigator.geolocation) navigator.geolocation.clearWatch(preWatch); preWatch = null; }
+async function renderPre() {
+  const t = typeById(preType);
+  let routes = [], last = null;
+  try {
+    routes = (await db.all('routes')).sort((a, b) => b.createdAt - a.createdAt);
+    last = (await db.listSummaries()).find((a) => a.type === t.id);
+  } catch (e) { /* ignora */ }
+  if (S.followRouteId && !routes.find((r) => r.id === S.followRouteId)) { S.followRouteId = null; saveSettings(); }
+  const tips = t.cat === 'water'
+    ? `<p class="hint">🌊 iPhone numa capa estanque presa ao corpo ou ao barco. Durante a gravação: ${SAIL.includes(t.id) ? 'rumo, vento e ângulo ao vento' : PADDLE.includes(t.id) ? 'remadas por minuto e ritmo por 500 m' : 'rumo e velocidade'}, <b>🛟 Homem ao mar</b> e <b>🆘 SOS</b>.</p>`
+    : '<p class="hint">Durante a gravação deixe o Trivect aberto: com a tela bloqueada o iPhone pausa o GPS. Use o <b>🌙 Modo bolso</b>.</p>';
+  $('#rec-idle').innerHTML = `
+    <button id="preBack" class="link-back">‹ Atividades</button>
+    <div class="pre-head"><span class="pre-ic">${t.icon}</span><h2>${h(t.label)}</h2></div>
+    <button class="wx-card ${t.cat === 'water' ? 'sea' : ''}" id="preWx"><div class="wx-loading">Carregando previsão…</div></button>
+    <div class="pre-gps" id="preGps">📡 Procurando GPS…</div>
     <label class="row route-row"><span>🧭 Seguir rota<small>Avisa por voz se você sair dela</small></span>
       <select id="idleRoute"><option value="">Nenhuma</option>${routes.map((r) => `<option value="${r.id}" ${r.id === S.followRouteId ? 'selected' : ''}>${h(r.name)}</option>`).join('')}</select></label>
-    <button id="btnStart" class="primary big">Iniciar ${h(t.label.toLowerCase())}</button>
-    ${t.cat === 'water' ? '<p class="hint">🌊 Leve o iPhone numa capa estanque presa ao corpo ou ao barco. A rota vem do GPS do iPhone, não da Mi Band.</p><button id="btnForecast" class="ghost wide">🌬 Previsão de vento e ondas aqui</button>' : ''}
-    ${t.cat === 'water' ? `<p class="hint">📍 Na tela de gravação: ${SAIL.includes(t.id) ? 'rumo, vento e ângulo ao vento, ' : PADDLE.includes(t.id) ? 'remadas por minuto e ritmo por 500 m, ' : 'rumo, '}botões <b>🛟 Homem ao mar</b> e <b>🆘 SOS</b>. Depois, na atividade: ${SAIL.includes(t.id) ? 'cambadas, jibes, VMG, ' : ''}vento e ▶ Replay.</p>` : ''}
+    ${last ? `<p class="hint">Última vez: ${G.fmtDate(last.start)} · ${distText(last.type, last.stats?.dist || 0).join(' ')}${last.stats?.moving ? ' em ' + G.fmtDur(last.stats.moving) : ''}</p>` : ''}
+    <button id="btnStart" class="start-btn">▶<span>Iniciar</span></button>
+    ${tips}
     <p class="hint" id="sunLine"></p>
-    <button id="btnSosIdle" class="danger wide">🆘 SOS</button>
-    <p class="hint">Durante a gravação, deixe o Trivect aberto. Com a tela bloqueada, o iPhone pausa o GPS do app. Use o <b>Modo bolso</b>.</p>
-    ${isStandalone() ? '' : '<p class="hint warn">Instale o Trivect na Tela de Início (Compartilhar → Adicionar à Tela de Início). Usando só no Safari, o iPhone pode apagar os dados salvos.</p>'}`;
-  $$('.type', $('#rec-idle')).forEach((b) => (b.onclick = () => {
-    selType = b.dataset.type; S.lastType = selType; saveSettings(); renderIdle();
-  }));
+    <button id="btnSosPre" class="danger wide">🆘 SOS</button>`;
+  $('#preBack').onclick = () => { stopPreWatch(); preType = null; renderIdle(); };
   $('#idleRoute').onchange = (e) => { S.followRouteId = e.target.value || null; saveSettings(); };
-  $('#btnStart').onclick = startAcquire;
-  if ($('#btnForecast')) $('#btnForecast').onclick = showForecast;
-  $('#btnSosIdle').onclick = openSos;
+  $('#btnStart').onclick = () => { stopPreWatch(); startAcquire(); };
+  $('#btnSosPre').onclick = openSos;
+  $('#preWx').onclick = () => (t.cat === 'water' ? showSeaWeather() : showLandWeather());
   showSunLine();
+  // aquece o GPS e mostra a precisão antes de começar
+  if (navigator.geolocation && preWatch == null) {
+    preWatch = navigator.geolocation.watchPosition((p) => {
+      const el = $('#preGps'); if (!el) { stopPreWatch(); return; }
+      const a = Math.round(p.coords.accuracy);
+      S.lastPos = { lat: +p.coords.latitude.toFixed(4), lon: +p.coords.longitude.toFixed(4) };
+      el.className = 'pre-gps ' + (a <= 15 ? 'ok' : a <= 30 ? 'mid' : 'bad');
+      el.textContent = a <= 15 ? `📡 GPS pronto · ±${a} m` : a <= 30 ? `📡 GPS razoável · ±${a} m` : `📡 GPS fraco · ±${a} m (vá para céu aberto)`;
+    }, () => { const el = $('#preGps'); if (el) el.textContent = '📡 Sem acesso ao GPS (veja Ajustes do iPhone → Localização)'; }, { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 });
+  }
+  // previsão resumida
+  const place = await wxPlace();
+  const box = $('#preWx');
+  if (!box || !place) { if (box) box.innerHTML = '<div class="wx-loading">Toque para escolher um local de previsão.</div>'; return; }
+  try {
+    if (t.cat === 'water') {
+      const { w, m } = await W.seaForecast(place.lat, place.lon);
+      const c = w.current, mi = m ? W.nowIndex(m.hourly.time, m.utc_offset_seconds) : 0;
+      const next = m ? W.tideEvents(m.hourly.time, m.hourly.sea_level_height_msl).find((e) => e.time >= m.hourly.time[mi]) : null;
+      if (!$('#preWx')) return;
+      box.innerHTML = `<div class="wx-top"><span class="wx-where">${place.chosen ? '📌' : '📍'} ${h(place.name)}</span><span class="wx-more">›</span></div>
+        <div class="wx-row big"><span>${arrow(c.wind_direction_10m + 180, 22)} ${Math.round(c.wind_speed_10m)} nós ${N.dirName(c.wind_direction_10m)}</span><span>rajada ${Math.round(c.wind_gusts_10m)}</span>
+        <span>🌊 ${m && m.current ? G.num(m.current.wave_height, 1) + ' m' : '—'}</span>${next ? `<span>${next.kind === 'alta' ? '⬆' : '⬇'} ${next.time.slice(11, 16)}</span>` : ''}</div>`;
+    } else {
+      const j = await W.landForecast(place.lat, place.lon);
+      const c = j.current, [ic, tx] = W.wmo(c.weather_code);
+      if (!$('#preWx')) return;
+      box.innerHTML = `<div class="wx-top"><span class="wx-where">${place.chosen ? '📌' : '📍'} ${h(place.name)}</span><span class="wx-more">›</span></div>
+        <div class="wx-row big"><span>${ic} ${Math.round(c.temperature_2m)}° ${tx}</span><span>💧 ${j.daily.precipitation_probability_max[0] ?? 0}%</span><span>💨 ${Math.round(c.wind_speed_10m)} km/h</span></div>`;
+    }
+  } catch (e) { if ($('#preWx')) box.innerHTML = '<div class="wx-loading">Sem internet para a previsão.</div>'; }
 }
 
 const PADDLE = ['caiaque', 'canoa', 'remo'];
@@ -446,27 +649,6 @@ function herePos() {
   });
 }
 const arrow = (deg, size = 18) => `<span class="warrow" style="font-size:${size}px;transform:rotate(${Math.round(deg)}deg)">↑</span>`;
-async function showForecast() {
-  const pos = await herePos();
-  if (!pos) { toast('Não sei onde você está. Permita a localização e tente de novo.'); return; }
-  const f = openFull(`<div class="full-head"><b>🌬 Vento e ondas</b><small>Próximas 24 h aqui (${pos.lat.toFixed(3)}, ${pos.lon.toFixed(3)}) · Open-Meteo</small></div>
-    <div class="scroll-pad" id="fcBody"><p class="hint">Carregando previsão…</p></div>
-    <div class="full-foot"><button id="fcClose" class="primary">Fechar</button></div>`);
-  $('#fcClose').onclick = f.close;
-  try {
-    const rows = await N.marineForecast(pos.lat, pos.lon, 24);
-    const st = N.sunTimes(new Date(), pos.lat, pos.lon);
-    $('#fcBody').innerHTML = `${st ? `<p class="hint">☀️ Nascer ${G.fmtTime(st.sunrise)} · pôr do sol ${G.fmtTime(st.sunset)}</p>` : ''}
-      <table class="splits fc"><thead><tr><th>Hora</th><th>Vento</th><th>Rajada</th><th>Ondas</th><th>Chuva</th></tr></thead><tbody>${rows.map((r) => `<tr class="${r.gust >= 25 ? 'strong' : ''}">
-        <td>${r.time.slice(11, 16)}</td>
-        <td>${arrow(r.dir + 180)} ${Math.round(r.spd)} nós <small>${N.dirName(r.dir)}</small></td>
-        <td>${Math.round(r.gust)}</td>
-        <td>${r.wave != null ? `${G.num(r.wave, 1)} m <small>${r.period ? Math.round(r.period) + ' s' : ''}</small>` : '—'}</td>
-        <td>${r.rain != null ? r.rain + '%' : ''}</td></tr>`).join('')}</tbody></table>
-      <p class="hint">A seta mostra para onde o vento sopra; a sigla, de onde ele vem. Linhas em destaque: rajadas de 25 nós ou mais. Ondas só aparecem perto do mar. Confira sempre os avisos da Marinha antes de sair.</p>`;
-  } catch (e) { $('#fcBody').innerHTML = '<p class="hint warn">Não foi possível carregar a previsão. Verifique a internet.</p>'; }
-}
-
 function startAcquire() {
   voice.unlock();
   if (typeById(selType).cat === 'foot' || PADDLE.includes(selType)) cadence.start(); // pede o acelerômetro neste toque
@@ -481,7 +663,7 @@ function startAcquire() {
       <button id="btnCancelAcq" class="ghost">Cancelar</button>
     </div>`;
   $('#btnGoNow').onclick = beginRecording;
-  $('#btnCancelAcq').onclick = () => rec.cancelAcquire();
+  $('#btnCancelAcq').onclick = () => { rec.cancelAcquire(); renderIdle(); };
   recMode();
 }
 
@@ -526,12 +708,13 @@ function setupLive() {
       <div><b id="lvAlt">--</b><small id="lvAltU">${t.cat === 'water' ? (PADDLE.includes(rec.type) ? 'remadas/min' : 'rumo') : 'altitude (m)'}</small></div>
       <div><b id="lvAcc">--</b><small id="lvAccU">${SAIL.includes(rec.type) ? 'vento' : 'precisão (m)'}</small></div>
     </div>
+    <div class="controls" id="lvControls"></div>
     <div id="mobPanel" class="mob" hidden></div>
     <div id="navBar" class="navbar" hidden></div>
     <div class="map-wrap"><div id="liveMap" class="map"></div>
       <button id="btnFollow" class="map-btn" hidden>◎ Centralizar</button></div>
-    <div class="controls" id="lvControls"></div>
-    <div class="controls sub">
+    <div class="controls sub three">
+      <button id="btnPocket" class="ghost">🌙 Modo bolso</button>
       <button id="btnMark" class="ghost">📍 Marcar ponto</button>
       <button id="btnBackHome" class="ghost">↩ Voltar ao início</button>
     </div>
@@ -554,6 +737,7 @@ function setupLive() {
     const f = rec.lastFix; if (f) liveMap.setView([f.lat, f.lon], Math.max(liveMap.getZoom(), 15));
   };
   $('#btnMark').onclick = addLiveMarker;
+  $('#btnPocket').onclick = openPocket;
   $('#btnBackHome').onclick = startTrackback;
   if ($('#btnMob')) $('#btnMob').onclick = markMob;
   $('#btnSos').onclick = openSos;
@@ -607,17 +791,22 @@ function distSpoken(m) {
 function renderControls() {
   const c = $('#lvControls');
   if (!c) return;
+  // Pausar/Retomar e Encerrar sempre grandes e visíveis
   if (rec.state === 'recording') {
-    c.innerHTML = `<button id="btnPause" class="ghost big">⏸ Pausar</button>
-                   <button id="btnPocket" class="primary big">🌙 Modo bolso</button>`;
+    c.innerHTML = `<button id="btnPause" class="ctl-btn pause">⏸<span>Pausar</span></button>
+                   <button id="btnFinish" class="ctl-btn stop">■<span>Encerrar</span></button>`;
     $('#btnPause').onclick = () => { rec.pause(); if (S.voice) voice.say('Pausado'); };
-    $('#btnPocket').onclick = openPocket;
   } else if (rec.state === 'paused') {
-    c.innerHTML = `<button id="btnResume" class="primary big">▶ Retomar</button>
-                   <button id="btnFinish" class="danger big">■ Finalizar</button>`;
+    c.innerHTML = `<button id="btnResume" class="ctl-btn go">▶<span>Retomar</span></button>
+                   <button id="btnFinish" class="ctl-btn stop">■<span>Encerrar</span></button>`;
     $('#btnResume').onclick = () => { voice.unlock(); rec.resume(); if (S.voice) voice.say('Retomando'); };
-    $('#btnFinish').onclick = finishRecording;
   }
+  if ($('#btnFinish')) $('#btnFinish').onclick = async () => {
+    const was = rec.state;
+    if (was === 'recording') rec.pause();
+    const r = await finishRecording();
+    if (r == null && was === 'recording' && rec.state === 'paused') { rec.resume(); } // desistiu de encerrar: continua gravando
+  };
 }
 
 function statusText() {
@@ -679,7 +868,7 @@ function updateLive() {
 }
 
 async function finishRecording() {
-  const r = await ask('Finalizar a atividade?', [
+  const r = await ask('Encerrar a atividade?', [
     { label: 'Salvar', value: 'save', cls: 'primary' },
     { label: 'Descartar', value: 'discard', cls: 'danger' },
     { label: 'Voltar', value: null },
@@ -693,9 +882,10 @@ async function finishRecording() {
     const finalId = typeById(act.type).cat === 'water' ? await reviewWater(act) : await reviewActivity(act);
     openDetail(finalId || act.id);
   } else if (r === 'discard') {
-    cadence.stop();
     const ok = await ask('Descartar esta gravação? Não dá para desfazer.', [
       { label: 'Descartar', value: true, cls: 'danger' }, { label: 'Cancelar', value: false }]);
+    if (!ok) return null;
+    cadence.stop();
     if (ok) {
       const actId = 'a' + rec.start;
       rec.discard();
@@ -703,6 +893,7 @@ async function finishRecording() {
       afterRecording();
     }
   }
+  return r;
 }
 async function saveNewActivity(act) {
   act.name = act.name || defaultName(act.type, act.start);
@@ -714,6 +905,7 @@ async function saveNewActivity(act) {
   await db.saveActivity(act);
 }
 function afterRecording() {
+  preType = null;
   if (liveMap) { liveMap.remove(); liveMap = null; }
   nav = null; navInfo = null;
   $('#rec-live').innerHTML = '';

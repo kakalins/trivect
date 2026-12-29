@@ -2,6 +2,13 @@
 
 PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem rede social, sem conta, sem servidor: todos os dados ficam no iPhone.
 
+## 0.5.1: navegação mais simples
+
+- **Tela inicial:** card de **previsão do tempo** no grupo Em terra e card de **vento, ondas, maré e temperatura da água** no grupo Na água, com o local do GPS. Tocando no card: previsão completa (próximas horas e dias, ou vento/ondas hora a hora e gráfico de marés) e opção de **ver outro local** (busca pelo nome ou escolha no mapa) antes de ir para lá
+- **Tela da atividade:** tocar numa atividade abre a tela dela, com previsão resumida, sinal do GPS, rota a seguir, última vez que você fez essa atividade e o botão **▶ Iniciar** em destaque
+- **Durante a gravação:** **Pausar/Retomar** e **Encerrar** grandes e sempre visíveis logo abaixo dos números; ao desistir de encerrar, a gravação continua
+- Maré: estimativa de modelo global (Open-Meteo); confira a tábua de marés oficial da Marinha para navegar
+
 ## Fase 5 (0.5.0): vídeo 3D e integração com o Giro 360
 
 - **🎬 Vídeo 3D** de qualquer atividade com GPS (botão na tela da atividade): a câmera percorre o trajeto sobre o relevo 3D (satélite, topográfico ou ruas), com a linha do caminho crescendo e um painel com distância, tempo, altitude, perfil e FC (se houver)

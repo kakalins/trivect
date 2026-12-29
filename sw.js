@@ -1,6 +1,6 @@
 // Service worker do Trivect: deixa o app abrir sem internet e guarda os mapas já vistos.
 // Ao publicar uma versão nova, mude VERSION.
-const VERSION = 'trivect-v0.5.0';
+const VERSION = 'trivect-v0.5.1';
 const TILE_CACHE = 'trivect-tiles-v1';
 const TILE_MAX = 5000;
 
@@ -8,7 +8,7 @@ const SHELL = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/db.js', 'js/geo.js', 'js/recorder.js', 'js/types.js', 'js/voice.js',
   'js/photos.js', 'js/routes.js', 'js/analysis.js',
-  'js/health.js', 'js/detect.js', 'js/askvoice.js', 'js/healthexport.js', 'js/guide.js', 'js/bioimport.js', 'js/nautical.js', 'js/video3d.js',
+  'js/health.js', 'js/detect.js', 'js/askvoice.js', 'js/healthexport.js', 'js/guide.js', 'js/bioimport.js', 'js/nautical.js', 'js/video3d.js', 'js/weather.js',
   'vendor/fflate/fflate.js',
   'vendor/exifr/exifr.js', 'vendor/giro/viewer.js', 'vendor/mp4muxer/mp4-muxer.min.js',
   'vendor/maplibre/maplibre-gl.js', 'vendor/maplibre/maplibre-gl.css',
