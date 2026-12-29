@@ -12,8 +12,9 @@ import * as D from './detect.js';
 import * as AV from './askvoice.js';
 import { importHealthExport } from './healthexport.js';
 import { guideHtml } from './guide.js';
+import { parseBioFile, bestMatch } from './bioimport.js';
 
-const VERSION = '0.3.1';
+const VERSION = '0.3.2';
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -859,6 +860,69 @@ async function refreshHr(ids) {
   }
 }
 
+
+// ======================================================================
+// BIOMETRIA OPCIONAL (arquivo do Strava associado pela data e horário)
+// ======================================================================
+async function applyBio(act, bio, fileName) {
+  const rows = bio.samples.filter((x) => x.hr).map((x) => ({ type: 'hr', t: x.t, t2: null, v: x.hr, src: 'Strava', id: `hr|${x.t}||${x.hr}|Strava` }));
+  for (let i = 0; i < rows.length; i += 2000) await db.putMany('health', rows.slice(i, i + 2000));
+  // cadência entra nos pontos da atividade (ajuda a identificar caminhada/corrida)
+  const cads = bio.samples.filter((x) => x.cad);
+  if (cads.length) {
+    let j = 0;
+    for (const p of act.points) {
+      while (j < cads.length - 1 && cads[j + 1].t <= p.t) j++;
+      const c = cads[j];
+      if (c && Math.abs(c.t - p.t) <= 5000 && !p.cad) p.cad = Math.round(c.cad < 120 && typeById(act.type).cat === 'foot' ? c.cad * 2 : c.cad);
+    }
+  }
+  act.bio = { src: 'Strava', file: fileName, nHr: rows.length, nCad: cads.length, at: Date.now() };
+  await db.saveActivity(act);
+  await refreshHr([act.id]);
+}
+
+async function importBioInto(file, act) {
+  let bio;
+  try { bio = await parseBioFile(file); } catch (e) { toast(`${file.name}: ${e.message}`, null, 5000); return; }
+  if (!bio.nHr && !bio.nCad) { toast('Este arquivo não tem frequência cardíaca. A atividade foi gravada na Mi Band? Veja “Como baixar do Strava”.', null, 6000); return; }
+  const m = bestMatch([act], bio.t0, bio.t1);
+  if (!m) {
+    const ok = await ask(`O arquivo é de ${G.fmtDate(bio.t0)} às ${G.fmtTime(bio.t0)}, mas esta atividade é de ${G.fmtDate(act.start)} às ${G.fmtTime(act.start)}. Os horários não coincidem.`,
+      [{ label: 'Procurar a atividade certa', value: 'find', cls: 'primary' }, { label: 'Cancelar', value: null }]);
+    if (ok === 'find') return importBioAuto(file, bio);
+    return;
+  }
+  await applyBio(act, bio, file.name);
+  toast(`Biometria associada: ${bio.nHr} leituras de FC.`, null, 5000);
+  if (currentTab === 'detail' && detailAct && detailAct.id === act.id) { detailAct = await db.getActivity(act.id); chartMode = 'hr'; renderDetail(); }
+}
+
+// Pelo botão de importar da lista: acha sozinho a atividade do mesmo horário
+async function importBioAuto(file, bio) {
+  const list = await db.listSummaries();
+  const m = bestMatch(list, bio.t0, bio.t1);
+  if (!m) { toast(`Nenhuma atividade do Trivect em ${G.fmtDate(bio.t0)} entre ${G.fmtTime(bio.t0)} e ${G.fmtTime(bio.t1)}.`, null, 6000); return false; }
+  const act = await db.getActivity(m.a.id);
+  await applyBio(act, bio, file.name);
+  toast(`Biometria associada a “${act.name}” (${bio.nHr} leituras de FC).`, () => openDetail(act.id), 6000);
+  return true;
+}
+
+function stravaHelp() {
+  const f = openFull(`<div class="full-head"><b>Biometria da Mi Band pelo Strava</b><small>Opcional: só para as atividades em que você quiser FC detalhada.</small></div>
+    <div class="scroll-pad help"><ol>
+      <li><b>Uma vez só:</b> no Mi Fitness, vá em <b>Perfil → Apps conectados → Strava</b> e autorize.</li>
+      <li>Na atividade, inicie a gravação no <b>Trivect</b> e também um <b>treino na Mi Band</b> (ex.: Caminhada ao ar livre). No fim, encerre os dois.</li>
+      <li>Espere o Mi Fitness sincronizar e a atividade aparecer no Strava.</li>
+      <li>No <b>Safari</b>, abra <b>strava.com</b> (a exportação só existe no site, não no app), entre na atividade, toque em <b>⋯</b> e escolha <b>Exportar GPX</b>. Se o treino da pulseira não tiver GPS, use <b>Exportar original</b> (arquivo .fit).</li>
+      <li>Salve em <b>Arquivos</b>. No Trivect, abra a atividade e toque em <b>❤️ Biometria do Strava</b>, ou importe pela aba <b>Atividades → Importar</b>: o Trivect encontra a atividade certa pelo horário.</li>
+    </ol>
+    <p class="hint">O Trivect continua usando o próprio GPS para a rota; do arquivo do Strava ele aproveita só a frequência cardíaca e a cadência.</p></div>
+    <div class="full-foot"><button id="shClose" class="primary">Entendi</button></div>`);
+  $('#shClose').onclick = f.close;
+}
+
 // ======================================================================
 // ATIVIDADES
 // ======================================================================
@@ -886,7 +950,7 @@ async function renderList() {
   const card = (label, r) => `<div class="sum"><small>${label}</small><b>${G.num(r.foot / 1000, 1)} km</b>
       <small>${r.water ? G.num(r.water / 1852, 1) + ' mn na água · ' : ''}${r.n} ativ. · ${G.fmtDur(r.time)}</small></div>`;
   let html = `<div class="sums">${card('Semana', sums.week)}${card('Mês', sums.month)}${card('Ano', sums.year)}</div>
-    <div class="row-btns"><label class="btn ghost">⬆ Importar GPX<input id="gpxIn" type="file" multiple hidden></label></div>`;
+    <div class="row-btns"><label class="btn ghost">⬆ Importar GPX / biometria do Strava<input id="gpxIn" type="file" multiple hidden></label></div>`;
   if (!list.length) html += '<p class="empty">Nenhuma atividade ainda. Grave a primeira na aba Gravar ou importe um GPX.</p>';
   let lastMonth = '';
   for (const a of list) {
@@ -911,10 +975,25 @@ function guessType(g) {
 }
 
 async function importGPX(files) {
-  let ok = 0, asRoute = 0;
+  let ok = 0, asRoute = 0, bioN = 0;
   for (const f of files) {
     try {
-      if (!/\.gpx$/i.test(f.name)) throw new Error('não é um arquivo .gpx');
+      const name = f.name.toLowerCase();
+      if (!/\.(gpx|tcx|fit)(\.gz)?$/.test(name)) throw new Error('use um arquivo GPX, TCX ou FIT');
+      // arquivos com FC que coincidem com uma atividade do Trivect: oferece associar a biometria
+      let bio = null;
+      try { bio = await parseBioFile(f); } catch (e) { bio = null; }
+      if (bio && bio.nHr && bio.t0) {
+        const m = bestMatch(await db.listSummaries(), bio.t0, bio.t1);
+        if (m) {
+          const r = await ask(`<b>${h(f.name)}</b> tem ${bio.nHr} leituras de frequência cardíaca e coincide com a sua atividade <b>${h(m.a.name)}</b> (${G.fmtDate(m.a.start)}, ${G.fmtTime(m.a.start)}).`, [
+            { label: 'Associar a biometria a ela', value: 'bio', cls: 'primary' },
+            ...(name.includes('.gpx') ? [{ label: 'Importar como atividade nova', value: 'new' }] : []),
+            { label: 'Pular', value: null }]);
+          if (r === 'bio') { const act = await db.getActivity(m.a.id); await applyBio(act, bio, f.name); bioN++; continue; }
+          if (r !== 'new') continue;
+        } else if (!name.includes('.gpx')) { toast(`${f.name}: nenhuma atividade do Trivect nesse horário.`, null, 5000); continue; }
+      } else if (!name.includes('.gpx')) { toast(`${f.name}: sem frequência cardíaca.`, null, 5000); continue; }
       const g = G.parseGPX(await f.text());
       if (g.points[0].t == null) {
         // sem horários: é um percurso planejado, vira rota
@@ -925,10 +1004,12 @@ async function importGPX(files) {
       const act = { id: 'g' + start + '-' + Math.random().toString(36).slice(2, 6), type: guessType(g.type).id, name: g.name,
         start, end: g.points.at(-1).t, points: g.points, gaps: [], source: 'gpx', createdAt: Date.now() };
       await saveNewActivity(act);
+      if (bio && bio.nHr) await applyBio(act, bio, f.name);
       ok++;
     } catch (e) { toast(`${f.name}: ${e.message}`, null, 5000); }
   }
-  if (ok || asRoute) toast(`${ok ? ok + ' atividade(s) importada(s). ' : ''}${asRoute ? asRoute + ' arquivo(s) sem horário virou(aram) rota (aba Mapa).' : ''}`, null, 5000);
+  const msg = [ok && `${ok} atividade(s) importada(s)`, bioN && `biometria associada a ${bioN} atividade(s)`, asRoute && `${asRoute} arquivo(s) sem horário virou(aram) rota (aba Mapa)`].filter(Boolean).join('. ');
+  if (msg) toast(msg + '.', null, 5000);
   if (currentTab === 'list') renderList();
 }
 
@@ -979,7 +1060,8 @@ async function renderDetail() {
     <div class="zones">${H.ZONES.map((Z) => { const sec = hs.zoneSec[Z.n]; const pct = (sec / zoneTotal) * 100;
       return `<div class="zone"><span>${Z.label}</span><span class="zbar"><span style="width:${pct}%;background:${Z.color}"></span></span><b>${G.fmtDur(sec)}</b></div>`; }).join('')}</div>` : '';
   const hrHint = hs && hs.approx ? '<p class="hint">❤️ O Mi Fitness só enviou ao Saúde a FC em blocos de 1 hora para este horário, sem o minuto de cada medição. Por isso aparecem só a faixa e a média aproximadas, sem gráfico, zonas e FC por volta.</p>'
-    : !hs && s.hasTime ? '<p class="hint">❤️ Sem dados de frequência cardíaca para este horário. Sincronize a Mi Band e rode o Atalho “Trivect Saúde” (aba Progresso).</p>' : '';
+    : !hs && s.hasTime ? '<p class="hint">❤️ Sem biometria nesta atividade (é opcional). Para ter FC, zonas e FC por volta: grave também um treino na Mi Band, baixe o GPX dessa atividade no Strava e toque em <b>Biometria do Strava</b> abaixo.</p>' : '';
+  const bioInfo = a.bio ? `<p class="hint">❤️ Biometria importada de <b>${h(a.bio.src)}</b> (${h(a.bio.file)}): ${a.bio.nHr} leituras de FC${a.bio.nCad ? `, ${a.bio.nCad} de cadência` : ''}.</p>` : '';
   const laps = a.laps || [];
   const lapHr = (l) => { if (!detailHr.samples.length) return ''; const v = detailHr.samples.filter((x) => x.t >= l.t0 && x.t <= l.t1).map((x) => x.v); return v.length ? Math.round(v.reduce((q, w) => q + w, 0) / v.length) : ''; };
   let tiro = 0;
@@ -1026,13 +1108,15 @@ async function renderDetail() {
       </div>
     </div>
     <canvas id="chart" class="chart"></canvas>
-    ${hrHint}${zonesHtml}${lapsHtml}
+    ${hrHint}${bioInfo}${zonesHtml}${lapsHtml}
     ${bestRows ? `<h3>Melhores marcas nesta atividade</h3><table class="splits"><tbody>${bestRows}</tbody></table>` : ''}
     ${segHtml}
     ${splitsRows ? `<h3>Parciais (${t.dist === 'mn' ? 'milha náutica' : 'km'})</h3>
       <table class="splits"><thead><tr><th>${t.dist === 'mn' ? 'mn' : 'km'}</th><th>Tempo</th><th>${t.speed === 'pace' ? 'Ritmo' : 'Velocidade'}</th></tr></thead><tbody>${splitsRows}</tbody></table>` : ''}
     <h3>Ações</h3>
     <div class="row-btns">
+      <label class="btn ghost ${s.hasTime ? '' : 'disabled'}">❤️ Biometria do Strava<input id="dBio" type="file" hidden ${s.hasTime ? '' : 'disabled'}></label>
+      <button id="dBioHelp" class="ghost">❓ Como baixar do Strava</button>
       <button id="dAnalyze" class="ghost" ${s.hasTime && t.cat === 'foot' ? '' : 'disabled'}>🔍 Analisar trechos</button>
       <button id="dAlt" class="ghost">⛰ Corrigir altitude</button>
       <button id="dRoute" class="ghost">🧭 Salvar como rota</button>
@@ -1067,6 +1151,8 @@ async function renderDetail() {
     toast('Rota salva. Ela aparece na aba Mapa e na tela Gravar.');
   };
   $('#dSeg').onclick = () => createSegment(a);
+  $('#dBio').onchange = async (e) => { const f = e.target.files[0]; e.target.value = ''; if (f) importBioInto(f, a); };
+  $('#dBioHelp').onclick = stravaHelp;
   $('#dAnalyze').onclick = async () => { const id = await reviewActivity(a, true); if (id) openDetail(id); };
   $('#dDel').onclick = async () => {
     const extra = detailMarkers.length ? ` As ${detailMarkers.length} fotos/pontos desta atividade também serão excluídos.` : '';
@@ -1321,7 +1407,7 @@ async function healthSection(list) {
     return list.filter((x) => x.start >= a && x.start < b && x.hr).reduce((q, x) => q + (x.hr.load || 0), 0);
   });
   const lastSync = await db.kvGet('healthSync');
-  return `<h3>Saúde · Mi Band</h3>
+  return `<h3>Saúde · Mi Band <small class="muted">(opcional)</small></h3>
     ${has ? `<div class="sums four">
       ${card('FC repouso', pick('rhr') != null ? `${pick('rhr')} bpm` : '—', '')}
       ${card('Sono', fmtSleep(pick('sleepMin')), 'última noite')}

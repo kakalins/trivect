@@ -275,3 +275,5 @@ textarea.text-in { min-height: 64px; resize: vertical; }
 .guide-phone { grid-column: 1 / -1; width: 62%; max-width: 240px; justify-self: center; margin-top: 10px; filter: drop-shadow(0 6px 14px rgba(0,0,0,.35)); }
 details.adv { margin-top: 12px; background: var(--card); border-radius: var(--radius); padding: 10px 12px; }
 details.adv summary { color: var(--muted); font-size: 14px; }
+
+label.btn.disabled { opacity: .4; pointer-events: none; }

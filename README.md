@@ -2,6 +2,14 @@
 
 PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem rede social, sem conta, sem servidor: todos os dados ficam no iPhone.
 
+## 0.3.2: biometria opcional pelo Strava
+
+- **Regra:** o Trivect grava a atividade com o GPS do iPhone. A biometria da Mi Band é **opcional** e entra por um arquivo do Strava, associado pela data e pelo horário
+- Lê **GPX** ("Exportar GPX"), **TCX** e **FIT** ("Exportar original", para treinos sem GPS). Aproveita a frequência cardíaca e a cadência; a rota continua sendo a do Trivect
+- Na atividade: **❤️ Biometria do Strava**. Na lista: **Importar GPX / biometria do Strava** encontra sozinho a atividade do mesmo horário
+- Com a FC do Strava voltam gráfico de FC, zonas, carga de treino e FC por volta do intervalado
+- A FC do Mi Fitness pelo app Saúde chega em blocos de 1 hora: o Trivect guarda todos os valores, remove repetidos e mostra só a faixa aproximada
+
 ## 0.3.1
 
 - **Importar a exportação do app Saúde** (Saúde → sua foto → Exportar Todos os Dados de Saúde → Salvar em Arquivos → Trivect → Progresso → Importar exportação do Saúde). Não precisa criar atalho. O arquivo é lido aos pedaços, então funciona mesmo com centenas de MB
