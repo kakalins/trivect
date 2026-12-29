@@ -12,7 +12,7 @@ import * as D from './detect.js';
 import * as AV from './askvoice.js';
 import { importHealthExport } from './healthexport.js';
 import { guideHtml } from './guide.js';
-import { parseBioFile, bestMatch } from './bioimport.js';
+import { parseBioFile, bestMatch, toTrackPoints } from './bioimport.js';
 
 const VERSION = '0.3.2';
 const $ = (s, el = document) => el.querySelector(s);
@@ -889,8 +889,8 @@ async function importBioInto(file, act) {
   const m = bestMatch([act], bio.t0, bio.t1);
   if (!m) {
     const ok = await ask(`O arquivo é de ${G.fmtDate(bio.t0)} às ${G.fmtTime(bio.t0)}, mas esta atividade é de ${G.fmtDate(act.start)} às ${G.fmtTime(act.start)}. Os horários não coincidem.`,
-      [{ label: 'Procurar a atividade certa', value: 'find', cls: 'primary' }, { label: 'Cancelar', value: null }]);
-    if (ok === 'find') return importBioAuto(file, bio);
+      [{ label: 'Procurar a atividade certa ou importar completa', value: 'find', cls: 'primary' }, { label: 'Cancelar', value: null }]);
+    if (ok === 'find') { await importGPX([file]); }
     return;
   }
   await applyBio(act, bio, file.name);
@@ -950,7 +950,7 @@ async function renderList() {
   const card = (label, r) => `<div class="sum"><small>${label}</small><b>${G.num(r.foot / 1000, 1)} km</b>
       <small>${r.water ? G.num(r.water / 1852, 1) + ' mn na água · ' : ''}${r.n} ativ. · ${G.fmtDur(r.time)}</small></div>`;
   let html = `<div class="sums">${card('Semana', sums.week)}${card('Mês', sums.month)}${card('Ano', sums.year)}</div>
-    <div class="row-btns"><label class="btn ghost">⬆ Importar GPX / biometria do Strava<input id="gpxIn" type="file" multiple hidden></label></div>`;
+    <div class="row-btns"><label class="btn ghost">⬆ Importar GPX, TCX ou FIT (Strava)<input id="gpxIn" type="file" multiple hidden></label></div>`;
   if (!list.length) html += '<p class="empty">Nenhuma atividade ainda. Grave a primeira na aba Gravar ou importe um GPX.</p>';
   let lastMonth = '';
   for (const a of list) {
@@ -960,7 +960,7 @@ async function renderList() {
     const [d, du] = distText(a.type, a.stats?.dist || 0);
     html += `<button class="item" data-id="${h(a.id)}">
       <span class="ti">${t.icon}</span>
-      <span class="item-main"><b>${h(a.name)}</b><small>${G.fmtDate(a.start)} · ${G.fmtTime(a.start)}${a.source === 'gpx' ? ' · importada' : ''}</small></span>
+      <span class="item-main"><b>${h(a.name)}</b><small>${G.fmtDate(a.start)} · ${G.fmtTime(a.start)}${a.source === 'gpx' ? ' · importada' : a.source === 'strava' ? ' · do Strava' : ''}</small></span>
       <span class="item-stats"><b>${d} ${du}</b><small>${a.stats?.moving ? G.fmtDur(a.stats.moving) : ''}</small></span></button>`;
   }
   el.innerHTML = html;
@@ -971,44 +971,66 @@ async function renderList() {
 function guessType(g) {
   const s = (g || '').toLowerCase();
   return TYPES.find((t) => t.id === s) || (/run|corr/.test(s) ? typeById('corrida') : /hik|trilh/.test(s) ? typeById('trilha')
-    : /sail|vela/.test(s) ? typeById('vela') : /kayak|caiaq/.test(s) ? typeById('caiaque') : /row|remo/.test(s) ? typeById('remo') : typeById('caminhada'));
+    : /sail|vela/.test(s) ? typeById('vela') : /kayak|caiaq|paddl|canoe|sup/.test(s) ? typeById('caiaque') : /row|remo/.test(s) ? typeById('remo')
+    : /motor|boat|power/.test(s) ? typeById('motor') : typeById('caminhada'));
 }
 
+// Atividade completa a partir de um arquivo do Strava (quando não existe no Trivect)
+async function createFromFile(file, bio) {
+  const pts = toTrackPoints(bio.samples);
+  const type = guessType(bio.sport).id;
+  const act = { id: 's' + bio.t0 + '-' + Math.random().toString(36).slice(2, 6), type, name: bio.name || defaultName(type, bio.t0),
+    start: bio.t0, end: bio.t1, points: pts, gaps: [], source: 'strava', file: file.name, createdAt: Date.now() };
+  await saveNewActivity(act);
+  if (pts.length < 2) {
+    // sem GPS (esteira, treino só na pulseira): usa a distância e o tempo do próprio arquivo
+    const moving = (bio.session && bio.session.timer) || (bio.t1 - bio.t0) / 1000;
+    const dist = bio.totalDist || 0;
+    act.noGps = true;
+    act.stats = { ...act.stats, hasTime: true, dist, moving, elapsed: (bio.session && bio.session.elapsed) || (bio.t1 - bio.t0) / 1000,
+      avgSpd: moving > 0 ? dist / moving : 0, maxSpd: Math.max(0, ...bio.samples.map((x) => x.spd || 0)) };
+    await db.saveActivity(act);
+  }
+  if (bio.nHr || bio.nCad) await applyBio(act, bio, file.name);
+  return act;
+}
+
+// Importa GPX, TCX ou FIT (ex.: do Strava):
+// • se já existe uma atividade do Trivect no mesmo horário → associa só FC e cadência;
+// • se não existe → cria a atividade completa (rota, altitude, tempos, distância, FC, cadência);
+// • GPX sem horários → vira rota planejada.
 async function importGPX(files) {
-  let ok = 0, asRoute = 0, bioN = 0;
+  let created = 0, asRoute = 0, bioN = 0;
   for (const f of files) {
     try {
       const name = f.name.toLowerCase();
       if (!/\.(gpx|tcx|fit)(\.gz)?$/.test(name)) throw new Error('use um arquivo GPX, TCX ou FIT');
-      // arquivos com FC que coincidem com uma atividade do Trivect: oferece associar a biometria
       let bio = null;
-      try { bio = await parseBioFile(f); } catch (e) { bio = null; }
-      if (bio && bio.nHr && bio.t0) {
-        const m = bestMatch(await db.listSummaries(), bio.t0, bio.t1);
-        if (m) {
-          const r = await ask(`<b>${h(f.name)}</b> tem ${bio.nHr} leituras de frequência cardíaca e coincide com a sua atividade <b>${h(m.a.name)}</b> (${G.fmtDate(m.a.start)}, ${G.fmtTime(m.a.start)}).`, [
-            { label: 'Associar a biometria a ela', value: 'bio', cls: 'primary' },
-            ...(name.includes('.gpx') ? [{ label: 'Importar como atividade nova', value: 'new' }] : []),
-            { label: 'Pular', value: null }]);
-          if (r === 'bio') { const act = await db.getActivity(m.a.id); await applyBio(act, bio, f.name); bioN++; continue; }
-          if (r !== 'new') continue;
-        } else if (!name.includes('.gpx')) { toast(`${f.name}: nenhuma atividade do Trivect nesse horário.`, null, 5000); continue; }
-      } else if (!name.includes('.gpx')) { toast(`${f.name}: sem frequência cardíaca.`, null, 5000); continue; }
-      const g = G.parseGPX(await f.text());
-      if (g.points[0].t == null) {
-        // sem horários: é um percurso planejado, vira rota
+      try { bio = await parseBioFile(f); } catch (e) { if (!name.includes('.gpx')) throw e; }
+      if (!bio || !bio.t0) {
+        if (!name.includes('.gpx')) throw new Error('o arquivo não tem horários');
+        const g = G.parseGPX(await f.text());
         await db.put('routes', RT.makeRoute(g.name, g.points, 'gpx'));
         asRoute++; continue;
       }
-      const start = g.points[0].t;
-      const act = { id: 'g' + start + '-' + Math.random().toString(36).slice(2, 6), type: guessType(g.type).id, name: g.name,
-        start, end: g.points.at(-1).t, points: g.points, gaps: [], source: 'gpx', createdAt: Date.now() };
-      await saveNewActivity(act);
-      if (bio && bio.nHr) await applyBio(act, bio, f.name);
-      ok++;
+      const m = bestMatch(await db.listSummaries(), bio.t0, bio.t1);
+      if (m) {
+        const hasBio = bio.nHr || bio.nCad;
+        const r = await ask(hasBio
+          ? `<b>${h(f.name)}</b> tem ${bio.nHr} leituras de frequência cardíaca e coincide com a sua atividade <b>${h(m.a.name)}</b> (${G.fmtDate(m.a.start)}, ${G.fmtTime(m.a.start)}).`
+          : `<b>${h(f.name)}</b> não tem frequência cardíaca e coincide com a atividade <b>${h(m.a.name)}</b> (${G.fmtDate(m.a.start)}, ${G.fmtTime(m.a.start)}), que já está no Trivect.`, [
+          ...(hasBio ? [{ label: 'Associar FC e cadência a ela', value: 'bio', cls: 'primary' }] : []),
+          { label: 'Importar como atividade nova', value: 'new', cls: hasBio ? '' : 'primary' },
+          { label: 'Pular', value: null }]);
+        if (r === 'bio') { const act = await db.getActivity(m.a.id); await applyBio(act, bio, f.name); bioN++; continue; }
+        if (r !== 'new') continue;
+      }
+      await createFromFile(f, bio);
+      created++;
     } catch (e) { toast(`${f.name}: ${e.message}`, null, 5000); }
   }
-  const msg = [ok && `${ok} atividade(s) importada(s)`, bioN && `biometria associada a ${bioN} atividade(s)`, asRoute && `${asRoute} arquivo(s) sem horário virou(aram) rota (aba Mapa)`].filter(Boolean).join('. ');
+  const msg = [created && `${created} atividade(s) importada(s) completa(s)`, bioN && `FC e cadência associadas a ${bioN} atividade(s)`,
+    asRoute && `${asRoute} arquivo(s) sem horário virou(aram) rota (aba Mapa)`].filter(Boolean).join('. ');
   if (msg) toast(msg + '.', null, 5000);
   if (currentTab === 'list') renderList();
 }
@@ -1022,13 +1044,14 @@ async function openDetail(id, back) {
   const a = await db.getActivity(id);
   if (!a) { toast('Atividade não encontrada.'); return; }
   detailAct = a;
-  chartMode = a.points.some((p) => p.alt != null) ? 'alt' : 'spd';
+  chartMode = a.points.length < 2 ? 'hr' : a.points.some((p) => p.alt != null) ? 'alt' : 'spd';
   show('detail', typeById(a.type).label, back);
   renderDetail();
 }
 
 async function renderDetail() {
   const a = detailAct, t = typeById(a.type), s = a.stats || {};
+  const noTrack = a.points.length < 2;
   try { detailMarkers = await db.markersOf(a.id); } catch (e) { detailMarkers = []; }
   try { detailHr = await H.hrForActivity(a, S); } catch (e) { detailHr = { samples: [], stats: null }; }
   const hs = detailHr.stats;
@@ -1048,7 +1071,7 @@ async function renderDetail() {
     stat(t.speed === 'pace' ? 'Ritmo médio' : 'Velocidade média', s.hasTime ? `${avg} ${au}` : '—'),
     stat('Velocidade máxima', s.hasTime ? `${G.num(speedUnitValue(a.type, s.maxSpd), 1)} ${speedUnitLabel(a.type)}` : '—'),
   ];
-  if (t.cat === 'foot' || s.gain > 5) {
+  if (!noTrack && (t.cat === 'foot' || s.gain > 5)) {
     cells.push(stat('Subida', `${Math.round(s.gain)} m`), stat('Descida', `${Math.round(s.loss)} m`));
     if (s.maxAlt != null) cells.push(stat('Altitude', `${Math.round(s.minAlt)}–${Math.round(s.maxAlt)} m${a.altCorrected ? ' <small>(terreno)</small>' : ''}`));
   }
@@ -1092,18 +1115,18 @@ async function renderDetail() {
 
   $('#view-detail').innerHTML = `
     <input id="dName" class="title-input" value="${h(a.name)}" aria-label="Nome da atividade">
-    <div class="meta">${G.fmtDate(a.start)} · ${G.fmtTime(a.start)}${a.source === 'gpx' ? ' · importada de GPX' : ''}</div>
+    <div class="meta">${G.fmtDate(a.start)} · ${G.fmtTime(a.start)}${a.source === 'gpx' ? ' · importada de GPX' : a.source === 'strava' ? ` · importada do Strava (${h(a.file || '')})` : ''}</div>
     <label class="row"><span>Tipo</span><select id="dType">${TYPES.map((x) => `<option value="${x.id}" ${x.id === a.type ? 'selected' : ''}>${x.icon} ${h(x.label)}</option>`).join('')}</select></label>
     ${gear.length ? `<label class="row"><span>Equipamento</span><select id="dGear"><option value="">Nenhum</option>${gear.map((g) => `<option value="${g.id}" ${g.id === a.gearId ? 'selected' : ''}>${h(g.name)}</option>`).join('')}</select></label>` : ''}
     ${totalGap ? `<p class="hint warn">⚠ O GPS ficou sem sinal ${a.gaps.length} vez(es), somando ${G.fmtDur(totalGap)}, provavelmente com a tela bloqueada. Esses trechos aparecem como linha reta.</p>` : ''}
-    <div class="map-wrap"><div id="detailMap" class="map tall"></div></div>
+    ${noTrack ? '<p class="hint">📍 Atividade sem GPS (por exemplo, treino só na pulseira ou na esteira): não há trajeto no mapa. Distância e tempo vêm do arquivo.</p>' : '<div class="map-wrap"><div id="detailMap" class="map tall"></div></div>'}
     <div class="stats-grid">${cells.join('')}</div>
     <h3>Fotos e pontos</h3>
     <div class="gallery">${gal}<label class="thumb add">＋<small>Fotos</small><input id="dPhotos" type="file" accept="image/*" multiple hidden></label></div>
     <div class="chart-head">
       <div class="seg-ctl">
-        <button data-m="alt" class="${chartMode === 'alt' ? 'on' : ''}">Altitude</button>
-        <button data-m="spd" class="${chartMode === 'spd' ? 'on' : ''}" ${s.hasTime ? '' : 'disabled'}>Velocidade</button>
+        <button data-m="alt" class="${chartMode === 'alt' ? 'on' : ''}" ${noTrack ? 'disabled' : ''}>Altitude</button>
+        <button data-m="spd" class="${chartMode === 'spd' ? 'on' : ''}" ${s.hasTime && !noTrack ? '' : 'disabled'}>Velocidade</button>
         ${detailHr.samples.length ? `<button data-m="hr" class="${chartMode === 'hr' ? 'on' : ''}">FC</button>` : ''}
       </div>
     </div>
@@ -1117,21 +1140,23 @@ async function renderDetail() {
     <div class="row-btns">
       <label class="btn ghost ${s.hasTime ? '' : 'disabled'}">❤️ Biometria do Strava<input id="dBio" type="file" hidden ${s.hasTime ? '' : 'disabled'}></label>
       <button id="dBioHelp" class="ghost">❓ Como baixar do Strava</button>
-      <button id="dAnalyze" class="ghost" ${s.hasTime && t.cat === 'foot' ? '' : 'disabled'}>🔍 Analisar trechos</button>
-      <button id="dAlt" class="ghost">⛰ Corrigir altitude</button>
-      <button id="dRoute" class="ghost">🧭 Salvar como rota</button>
-      <button id="dSeg" class="ghost" ${s.hasTime ? '' : 'disabled'}>⏱ Criar segmento</button>
-      <button id="dGpx" class="ghost">⬇ Exportar GPX</button>
+      <button id="dAnalyze" class="ghost" ${s.hasTime && t.cat === 'foot' && !noTrack ? '' : 'disabled'}>🔍 Analisar trechos</button>
+      <button id="dAlt" class="ghost" ${noTrack ? 'disabled' : ''}>⛰ Corrigir altitude</button>
+      <button id="dRoute" class="ghost" ${noTrack ? 'disabled' : ''}>🧭 Salvar como rota</button>
+      <button id="dSeg" class="ghost" ${s.hasTime && !noTrack ? '' : 'disabled'}>⏱ Criar segmento</button>
+      <button id="dGpx" class="ghost" ${noTrack ? 'disabled' : ''}>⬇ Exportar GPX</button>
       <button id="dDel" class="danger">Excluir</button>
     </div>`;
 
   if (detailMap) { detailMap.remove(); detailMap = null; }
-  detailMap = makeMap($('#detailMap'));
-  const line = L.polyline(segmentsOf(a.points), { color: '#ff6b35', weight: 5 }).addTo(detailMap);
-  L.circleMarker(ll(a.points[0]), { radius: 7, color: '#fff', weight: 2, fillColor: '#2ecc71', fillOpacity: 1 }).addTo(detailMap).bindTooltip('Início');
-  L.circleMarker(ll(a.points.at(-1)), { radius: 7, color: '#fff', weight: 2, fillColor: '#e74c3c', fillOpacity: 1 }).addTo(detailMap).bindTooltip('Fim');
-  addMarkersTo(detailMap, detailMarkers, renderDetail);
-  setTimeout(() => { if (!detailMap) return; detailMap.invalidateSize(); detailMap.fitBounds(line.getBounds(), { padding: [24, 24] }); }, 60);
+  if (!noTrack) {
+    detailMap = makeMap($('#detailMap'));
+    const line = L.polyline(segmentsOf(a.points), { color: '#ff6b35', weight: 5 }).addTo(detailMap);
+    L.circleMarker(ll(a.points[0]), { radius: 7, color: '#fff', weight: 2, fillColor: '#2ecc71', fillOpacity: 1 }).addTo(detailMap).bindTooltip('Início');
+    L.circleMarker(ll(a.points.at(-1)), { radius: 7, color: '#fff', weight: 2, fillColor: '#e74c3c', fillOpacity: 1 }).addTo(detailMap).bindTooltip('Fim');
+    addMarkersTo(detailMap, detailMarkers, renderDetail);
+    setTimeout(() => { if (!detailMap) return; detailMap.invalidateSize(); detailMap.fitBounds(line.getBounds(), { padding: [24, 24] }); }, 60);
+  }
 
   drawDetailChart();
   $$('.seg-ctl button').forEach((b) => (b.onclick = () => { chartMode = b.dataset.m; $$('.seg-ctl button').forEach((x) => x.classList.toggle('on', x === b)); drawDetailChart(); }));
@@ -1185,6 +1210,11 @@ async function correctAltitude(a) {
 function drawDetailChart() {
   const a = detailAct, cv = $('#chart');
   if (!cv) return;
+  if (a.points.length < 2) { // sem GPS: FC ao longo do tempo
+    const sm = (detailHr && detailHr.samples || []).slice().sort((p, q) => p.t - q.t);
+    drawChart(cv, sm.length > 1 ? sm.map((x) => (x.t - a.start) / 60000) : [0, 1], sm.length > 1 ? sm.map((x) => x.v) : [null, null], '#e5484d', 'bpm', 'min');
+    return;
+  }
   const st = G.computeStats(a.points, splitLenFor(a.type));
   const xs = st.cum.map((m) => (typeById(a.type).dist === 'mn' ? m / 1852 : m / 1000));
   let ys, color, unit;

@@ -14,7 +14,8 @@ function parseGpxOrTcx(text) {
   if (doc.getElementsByTagName('parsererror').length) throw new Error('arquivo inválido');
   const out = [];
   let hasGps = false;
-  const pts = [...doc.getElementsByTagName('*')].filter((e) => local(e) === 'trkpt' || local(e) === 'trackpoint');
+  const all = [...doc.getElementsByTagName('*')];
+  const pts = all.filter((e) => local(e) === 'trkpt' || local(e) === 'trackpoint');
   for (const p of pts) {
     const time = childText(p, 'time');
     const t = time ? Date.parse(time) : NaN;
@@ -23,12 +24,22 @@ function parseGpxOrTcx(text) {
     let hr = childText(p, 'hr');
     if (hr == null) { const hb = [...p.getElementsByTagName('*')].find((e) => local(e) === 'heartratebpm'); if (hb) hr = childText(hb, 'value'); }
     const cad = childText(p, 'cad') ?? childText(p, 'cadence') ?? childText(p, 'runcadence');
-    if (p.getAttribute('lat') || childText(p, 'latitudedegrees')) hasGps = true;
+    const lat = parseFloat(p.getAttribute('lat') ?? childText(p, 'latitudedegrees'));
+    const lon = parseFloat(p.getAttribute('lon') ?? childText(p, 'longitudedegrees'));
+    const alt = parseFloat(childText(p, 'ele') ?? childText(p, 'altitudemeters'));
+    const d = parseFloat(childText(p, 'distancemeters'));
     const h = hr != null ? parseFloat(hr) : null;
     const c = cad != null ? parseFloat(cad) : null;
-    if ((h && h >= 25 && h <= 250) || c) out.push({ t, hr: h && h >= 25 && h <= 250 ? Math.round(h) : null, cad: c || null });
+    const gps = isFinite(lat) && isFinite(lon) && !(lat === 0 && lon === 0);
+    if (gps) hasGps = true;
+    out.push({ t, hr: h && h >= 25 && h <= 250 ? Math.round(h) : null, cad: c || null,
+      lat: gps ? lat : null, lon: gps ? lon : null, alt: isFinite(alt) ? alt : null, dist: isFinite(d) ? d : null, spd: null });
   }
-  return { samples: out, hasGps };
+  const nameEl = all.find((e) => local(e) === 'name');
+  const typeEl = all.find((e) => local(e) === 'type');
+  const actEl = all.find((e) => local(e) === 'activity');
+  const sport = (actEl && actEl.getAttribute('Sport')) || (typeEl && typeEl.textContent.trim()) || '';
+  return { samples: out, hasGps, name: nameEl ? nameEl.textContent.trim() : null, sport };
 }
 
 // FIT: formato binário dos relógios. Lê só as mensagens "record" (horário, FC, cadência, posição).
@@ -42,7 +53,8 @@ export function parseFit(buf) {
   const end = hsz + dv.getUint32(4, true);
   const defs = {};
   const out = [];
-  let pos = hsz, lastTs = 0, hasGps = false;
+  let pos = hsz, lastTs = 0, hasGps = false, sportNum = null;
+  const session = {};
   const read = (p, size, little, base) => {
     const t = base & 0x1f;
     if (size === 1) return u8[p];
@@ -81,16 +93,29 @@ export function parseFit(buf) {
     for (const f of d.fields) { rec[f.num] = read(p, f.size, d.little, f.base); p += f.size; }
     p += d.devSize;
     if (rec[253] != null && rec[253] !== 0xffffffff) lastTs = rec[253];
+    const ok = (v, inv) => v != null && v !== inv;
     if (d.gnum === 20) { // record
-      const ts = rec[253] != null && rec[253] !== 0xffffffff ? rec[253] : ctsTs ?? lastTs;
-      const hr = rec[3] != null && rec[3] !== 0xff && rec[3] >= 25 ? rec[3] : null;
-      const cad = rec[4] != null && rec[4] !== 0xff ? rec[4] : null;
-      if (rec[0] != null && rec[0] !== 0x7fffffff) hasGps = true;
-      if (ts && (hr || cad)) out.push({ t: (ts + FIT_EPOCH) * 1000, hr, cad });
+      const ts = ok(rec[253], 0xffffffff) ? rec[253] : ctsTs ?? lastTs;
+      const hr = ok(rec[3], 0xff) && rec[3] >= 25 ? rec[3] : null;
+      const cad = ok(rec[4], 0xff) ? rec[4] : null;
+      const SC = 180 / 2 ** 31; // "semicírculos" → graus
+      const gps = ok(rec[0], 0x7fffffff) && ok(rec[1], 0x7fffffff) && !(rec[0] === 0 && rec[1] === 0);
+      if (gps) hasGps = true;
+      const alt = ok(rec[78], 0xffffffff) ? rec[78] / 5 - 500 : ok(rec[2], 0xffff) ? rec[2] / 5 - 500 : null;
+      const spd = ok(rec[73], 0xffffffff) ? rec[73] / 1000 : ok(rec[6], 0xffff) ? rec[6] / 1000 : null;
+      if (ts) out.push({ t: (ts + FIT_EPOCH) * 1000, hr, cad, lat: gps ? rec[0] * SC : null, lon: gps ? rec[1] * SC : null,
+        alt, spd, dist: ok(rec[5], 0xffffffff) ? rec[5] / 100 : null });
+    } else if (d.gnum === 12 && ok(rec[0], 0xff)) sportNum = rec[0]; // sport
+    else if (d.gnum === 18) { // session
+      if (ok(rec[5], 0xff)) sportNum = sportNum ?? rec[5];
+      if (ok(rec[9], 0xffffffff)) session.dist = rec[9] / 100;
+      if (ok(rec[8], 0xffffffff)) session.timer = rec[8] / 1000;
+      if (ok(rec[7], 0xffffffff)) session.elapsed = rec[7] / 1000;
     }
     return p;
   }
-  return { samples: out, hasGps };
+  const SPORTS = { 1: 'running', 2: 'cycling', 11: 'walking', 15: 'rowing', 17: 'hiking', 19: 'paddling', 32: 'sailing', 41: 'kayaking', 37: 'sup' };
+  return { samples: out, hasGps, name: null, sport: SPORTS[sportNum] || (sportNum != null ? 'other' : ''), session };
 }
 
 export async function parseBioFile(file) {
@@ -104,8 +129,12 @@ export async function parseBioFile(file) {
     r = parseGpxOrTcx(text);
   } else throw new Error('use um arquivo GPX, TCX ou FIT exportado do Strava');
   r.samples.sort((a, b) => a.t - b.t);
+  r.samples = r.samples.filter((s, i, arr) => i === 0 || s.t !== arr[i - 1].t);
   const hr = r.samples.filter((s) => s.hr);
-  return { ...r, nHr: hr.length, nCad: r.samples.filter((s) => s.cad).length,
+  // distância total quando não há GPS (esteira, treino só na pulseira)
+  const lastDist = [...r.samples].reverse().find((s) => s.dist != null);
+  r.totalDist = (r.session && r.session.dist) || (lastDist ? lastDist.dist : null);
+  return { ...r, nHr: hr.length, nCad: r.samples.filter((s) => s.cad).length, nGps: r.samples.filter((s) => s.lat != null).length,
     t0: r.samples.length ? r.samples[0].t : null, t1: r.samples.length ? r.samples.at(-1).t : null };
 }
 
@@ -120,4 +149,10 @@ export function bestMatch(list, t0, t1) {
     if (!best || ov > best.ov) best = { a, ov, frac };
   }
   return best;
+}
+
+// Pontos no formato do Trivect (só os que têm posição)
+export function toTrackPoints(samples) {
+  return samples.filter((s) => s.lat != null).map((s) => ({ t: s.t, lat: +s.lat.toFixed(6), lon: +s.lon.toFixed(6),
+    alt: s.alt != null ? Math.round(s.alt * 10) / 10 : null, acc: null, spd: s.spd, s: 0, ...(s.cad ? { cad: s.cad } : {}) }));
 }

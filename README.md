@@ -5,7 +5,9 @@ PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem r
 ## 0.3.2: biometria opcional pelo Strava
 
 - **Regra:** o Trivect grava a atividade com o GPS do iPhone. A biometria da Mi Band é **opcional** e entra por um arquivo do Strava, associado pela data e pelo horário
-- Lê **GPX** ("Exportar GPX"), **TCX** e **FIT** ("Exportar original", para treinos sem GPS). Aproveita a frequência cardíaca e a cadência; a rota continua sendo a do Trivect
+- Lê **GPX** ("Exportar GPX"), **TCX** e **FIT** ("Exportar original", para treinos sem GPS)
+- **Se já existe a atividade no Trivect** (mesmo horário): associa só a frequência cardíaca e a cadência; a rota continua sendo a do Trivect
+- **Se não existe:** importa a atividade completa (rota, altitude, horários, distância, velocidade, tipo, FC e cadência). Treinos sem GPS (esteira, só na pulseira) entram com distância e tempo do arquivo, sem mapa
 - Na atividade: **❤️ Biometria do Strava**. Na lista: **Importar GPX / biometria do Strava** encontra sozinho a atividade do mesmo horário
 - Com a FC do Strava voltam gráfico de FC, zonas, carga de treino e FC por volta do intervalado
 - A FC do Mi Fitness pelo app Saúde chega em blocos de 1 hora: o Trivect guarda todos os valores, remove repetidos e mostra só a faixa aproximada
