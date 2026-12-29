@@ -407,7 +407,9 @@ async function renderIdle() {
       <select id="idleRoute"><option value="">Nenhuma</option>${routes.map((r) => `<option value="${r.id}" ${r.id === S.followRouteId ? 'selected' : ''}>${h(r.name)}</option>`).join('')}</select></label>
     <button id="btnStart" class="primary big">Iniciar ${h(t.label.toLowerCase())}</button>
     ${t.cat === 'water' ? '<p class="hint">🌊 Leve o iPhone numa capa estanque presa ao corpo ou ao barco. A rota vem do GPS do iPhone, não da Mi Band.</p><button id="btnForecast" class="ghost wide">🌬 Previsão de vento e ondas aqui</button>' : ''}
+    ${t.cat === 'water' ? `<p class="hint">📍 Na tela de gravação: ${SAIL.includes(t.id) ? 'rumo, vento e ângulo ao vento, ' : PADDLE.includes(t.id) ? 'remadas por minuto e ritmo por 500 m, ' : 'rumo, '}botões <b>🛟 Homem ao mar</b> e <b>🆘 SOS</b>. Depois, na atividade: ${SAIL.includes(t.id) ? 'cambadas, jibes, VMG, ' : ''}vento e ▶ Replay.</p>` : ''}
     <p class="hint" id="sunLine"></p>
+    <button id="btnSosIdle" class="danger wide">🆘 SOS</button>
     <p class="hint">Durante a gravação, deixe o Trivect aberto. Com a tela bloqueada, o iPhone pausa o GPS do app. Use o <b>Modo bolso</b>.</p>
     ${isStandalone() ? '' : '<p class="hint warn">Instale o Trivect na Tela de Início (Compartilhar → Adicionar à Tela de Início). Usando só no Safari, o iPhone pode apagar os dados salvos.</p>'}`;
   $$('.type', $('#rec-idle')).forEach((b) => (b.onclick = () => {
@@ -416,6 +418,7 @@ async function renderIdle() {
   $('#idleRoute').onchange = (e) => { S.followRouteId = e.target.value || null; saveSettings(); };
   $('#btnStart').onclick = startAcquire;
   if ($('#btnForecast')) $('#btnForecast').onclick = showForecast;
+  $('#btnSosIdle').onclick = openSos;
   showSunLine();
 }
 
@@ -902,9 +905,10 @@ function updateMob() {
   $('#mobArrow').style.transform = `rotate(${Math.round(cog != null ? brg - cog : brg)}deg)`;
 }
 
-function openSos() {
-  const f = rec.lastFix || S.lastPos;
-  const t = typeById(currentType());
+async function openSos() {
+  let f = rec.lastFix;
+  if (!f) { toast('Obtendo sua posição…', null, 10000); f = await herePos(); $('#toast').hidden = true; }
+  const t = typeById(rec.state === 'idle' ? selType : currentType());
   const where = f ? `https://maps.apple.com/?ll=${f.lat.toFixed(6)},${f.lon.toFixed(6)}&q=SOS` : '(sem posição de GPS)';
   const coords = f ? `${f.lat.toFixed(5)}, ${f.lon.toFixed(5)}` : '';
   const msg = `🆘 SOS – preciso de ajuda. ${t.label}. Minha localização às ${G.fmtTime(Date.now())}: ${where}${coords ? ` (${coords}${f.acc ? `, ±${Math.round(f.acc)} m` : ''})` : ''}`;
@@ -2320,7 +2324,9 @@ async function renderSettings() {
     <label class="btn ghost wide">⬆ Restaurar backup<input id="sRestore" type="file" hidden></label>
 
     <h3>Sobre</h3>
-    <p class="hint">Trivect ${VERSION} · Fase 3 (saúde da Mi Band, identificação automática, perguntas por voz)<br>
+    <label class="row"><span>Versão instalada<small>Fase 5: vídeo 3D, náutica, segurança, biometria e Giro 360</small></span><b>${VERSION}</b></label>
+    <button id="sUpdate" class="ghost wide">🔄 Procurar atualização</button>
+    <p class="hint">
     ${isStandalone() ? 'Instalado na Tela de Início ✓' : 'Rodando no navegador: instale na Tela de Início para usar como app.'}<br>
     Mapas: © OpenStreetMap, OpenTopoMap, Esri · Altitude: Open-Meteo · 360: Pannellum.</p>`;
   $('#sAuto').onchange = (e) => { S.autoPause = e.target.checked; saveSettings(); };
@@ -2328,6 +2334,7 @@ async function renderSettings() {
   $('#sAcc').onchange = (e) => { S.maxAcc = +e.target.value; saveSettings(); };
   $('#sTestVoice').onclick = () => { voice.unlock(); voice.beep(2); setTimeout(() => voice.say('Olá! Este é o Trivect. Um quilômetro. Tempo 6 minutos e 10 segundos.'), 600); };
   $('#sTestGps').onclick = testGps;
+  $('#sUpdate').onclick = checkForUpdate;
   $('#sDetect').onchange = (e) => { S.detect = e.target.checked; saveSettings(); };
   $('#sVoiceQ').onchange = (e) => { S.voiceQ = e.target.checked; saveSettings(); };
   $('#sAge').onchange = (e) => { S.age = +e.target.value || null; saveSettings(); renderSettings(); };
@@ -2455,21 +2462,44 @@ async function boot() {
   } catch (e) { /* sem gravação pendente */ }
 }
 
-// Service worker: funciona offline e avisa quando há versão nova
+// Service worker: funciona offline e se atualiza sozinho
+let swReg = null;
+async function applyUpdate(w) {
+  if (!w || rec.state !== 'idle') return false;
+  try { if (await db.kvGet('current')) return false; } catch (e) { /* ignora */ } // gravação interrompida esperando
+  w.postMessage('skipWaiting');
+  return true;
+}
 if ('serviceWorker' in navigator) {
   navigator.serviceWorker.register('./sw.js').then((reg) => {
-    const offer = (w) => {
-      if (rec.state !== 'idle') return; // nunca interrompe uma gravação
-      toast('Nova versão do Trivect disponível. Toque aqui para atualizar.', () => w.postMessage('skipWaiting'), 12000);
-    };
-    if (reg.waiting && navigator.serviceWorker.controller) offer(reg.waiting);
+    swReg = reg;
+    // versão nova já baixada: aplica ao abrir o app, se não houver gravação
+    if (reg.waiting && navigator.serviceWorker.controller) applyUpdate(reg.waiting);
     reg.addEventListener('updatefound', () => {
       const nw = reg.installing;
-      if (nw) nw.addEventListener('statechange', () => { if (nw.state === 'installed' && navigator.serviceWorker.controller) offer(nw); });
+      if (nw) nw.addEventListener('statechange', async () => {
+        if (nw.state !== 'installed' || !navigator.serviceWorker.controller) return;
+        // logo depois de abrir o app: aplica direto; no meio do uso: avisa
+        if (performance.now() < 15000 && await applyUpdate(nw)) return;
+        if (rec.state === 'idle') toast('Nova versão do Trivect disponível. Toque aqui para atualizar.', () => applyUpdate(nw), 15000);
+      });
     });
+    reg.update().catch(() => {});
   }).catch(() => {});
+  // ao voltar para o app, procura versão nova
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && swReg && rec.state === 'idle') swReg.update().catch(() => {}); });
   let reloading = false;
   navigator.serviceWorker.addEventListener('controllerchange', () => { if (!reloading) { reloading = true; location.reload(); } });
+}
+
+async function checkForUpdate() {
+  if (!swReg) { toast('Atualização automática indisponível neste navegador.'); return; }
+  toast('Procurando atualização…', null, 8000);
+  try { await swReg.update(); } catch (e) { toast('Sem internet para procurar atualização.'); return; }
+  const w = swReg.waiting || swReg.installing;
+  if (!w) { toast(`Você já está na versão mais recente (${VERSION}).`); return; }
+  const go = async () => { if (!(await applyUpdate(swReg.waiting))) toast('Finalize a gravação antes de atualizar.'); };
+  if (swReg.waiting) go(); else w.addEventListener('statechange', () => { if (w.state === 'installed') go(); });
 }
 
 window.addEventListener('resize', () => { if (currentTab === 'detail' && detailAct) drawDetailChart(); });
