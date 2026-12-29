@@ -854,7 +854,7 @@ async function refreshHr(ids) {
     const a = await db.getActivity(id);
     if (!a) continue;
     const { stats } = await H.hrForActivity(a, S);
-    const hr = stats ? { avg: stats.avg, max: stats.max, load: stats.load } : null;
+    const hr = stats ? { avg: stats.avg, max: stats.max, load: stats.load, approx: !!stats.approx } : null;
     if (JSON.stringify(hr) !== JSON.stringify(a.hr || null)) { a.hr = hr; await db.saveActivity(a); }
   }
 }
@@ -952,7 +952,7 @@ async function renderDetail() {
   try { detailHr = await H.hrForActivity(a, S); } catch (e) { detailHr = { samples: [], stats: null }; }
   const hs = detailHr.stats;
   if (s.hasTime) {
-    const hrSum = hs ? { avg: hs.avg, max: hs.max, load: hs.load } : null;
+    const hrSum = hs ? { avg: hs.avg, max: hs.max, load: hs.load, approx: !!hs.approx } : null;
     if (JSON.stringify(hrSum) !== JSON.stringify(a.hr || null)) { a.hr = hrSum; db.saveActivity(a); }
   }
   let gear = [], segs = [];
@@ -971,13 +971,15 @@ async function renderDetail() {
     cells.push(stat('Subida', `${Math.round(s.gain)} m`), stat('Descida', `${Math.round(s.loss)} m`));
     if (s.maxAlt != null) cells.push(stat('Altitude', `${Math.round(s.minAlt)}–${Math.round(s.maxAlt)} m${a.altCorrected ? ' <small>(terreno)</small>' : ''}`));
   }
-  if (hs) cells.push(stat('FC média / máx', `${hs.avg} / ${hs.max} bpm`), stat('Carga de treino', `${hs.load}`));
+  if (hs && hs.approx) cells.push(stat('FC no período (aprox.)', `${hs.min}–${hs.max} bpm`), stat('FC média do bloco', `${hs.avg} bpm`));
+  else if (hs) cells.push(stat('FC média / máx', `${hs.avg} / ${hs.max} bpm`), stat('Carga de treino', `${hs.load}`));
   const maxHr = H.hrMaxFrom(S);
   const zoneTotal = hs ? hs.zoneSec.slice(1).reduce((x, v) => x + v, 0) : 0;
   const zonesHtml = hs && zoneTotal > 0 ? `<h3>Zonas de frequência cardíaca <small class="muted">(FC máx ${maxHr})</small></h3>
     <div class="zones">${H.ZONES.map((Z) => { const sec = hs.zoneSec[Z.n]; const pct = (sec / zoneTotal) * 100;
       return `<div class="zone"><span>${Z.label}</span><span class="zbar"><span style="width:${pct}%;background:${Z.color}"></span></span><b>${G.fmtDur(sec)}</b></div>`; }).join('')}</div>` : '';
-  const hrHint = !hs && s.hasTime ? '<p class="hint">❤️ Sem dados de frequência cardíaca para este horário. Sincronize a Mi Band e rode o Atalho “Trivect Saúde” (aba Progresso).</p>' : '';
+  const hrHint = hs && hs.approx ? '<p class="hint">❤️ O Mi Fitness só enviou ao Saúde a FC em blocos de 1 hora para este horário, sem o minuto de cada medição. Por isso aparecem só a faixa e a média aproximadas, sem gráfico, zonas e FC por volta.</p>'
+    : !hs && s.hasTime ? '<p class="hint">❤️ Sem dados de frequência cardíaca para este horário. Sincronize a Mi Band e rode o Atalho “Trivect Saúde” (aba Progresso).</p>' : '';
   const laps = a.laps || [];
   const lapHr = (l) => { if (!detailHr.samples.length) return ''; const v = detailHr.samples.filter((x) => x.t >= l.t0 && x.t <= l.t1).map((x) => x.v); return v.length ? Math.round(v.reduce((q, w) => q + w, 0) / v.length) : ''; };
   let tiro = 0;

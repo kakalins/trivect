@@ -40,7 +40,7 @@ export function createParser(sinceMs) {
       if (type === 'spo2' && s.v <= 1) s.v *= 100;
       if (type === 'weight' && /lb/.test(attr(tag, 'unit') || '')) s.v *= 0.4536;
     }
-    s.id = `${type}|${t}|${src}`;
+    s.id = `${type}|${t}|${s.t2 ?? ''}|${s.v ?? s.stage}|${src}`;
     st.batch.push(s); st.total++;
     st.counts[type] = (st.counts[type] || 0) + 1;
     if (t < st.t0) st.t0 = t; if (t > st.t1) st.t1 = t;

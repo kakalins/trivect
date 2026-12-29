@@ -70,7 +70,8 @@ export function parseText(text) {
     if ((type === 'hr' || type === 'rhr') && (s.v < 25 || s.v > 250)) { bad++; continue; }
     if ((type === 'spo2' && s.v <= 0) || (type === 'steps' && s.v < 0)) { bad++; continue; }
     if (type === 'spo2' && s.v <= 1) s.v *= 100;
-    s.id = `${type}|${t}|${s.src}`;
+    // o valor entra no id: o Mi Fitness grava várias medições com o mesmo horário (blocos de 1 hora)
+    s.id = `${type}|${t}|${s.t2 ?? ''}|${s.v ?? s.stage}|${s.src}`;
     out.push(s);
   }
   return { samples: out, bad };
@@ -167,8 +168,30 @@ export function hrStats(samples, maxHr) {
   return { avg: Math.round(sum / n), max: Math.round(max), n, zoneSec, load };
 }
 
+// Medições "em bloco": o Mi Fitness grava a FC no Saúde em blocos de 1 hora (vários valores com o
+// mesmo início, ex.: 18:00–19:00). Nesses casos não há o minuto exato de cada medição.
+const BLOCK_MS = 5 * 60e3;
+export function splitPrecise(samples) {
+  const byT = {};
+  for (const s of samples) byT[s.t] = (byT[s.t] || 0) + 1;
+  const precise = [], blocks = [];
+  for (const s of samples) {
+    const isBlock = (s.t2 && s.t2 - s.t >= BLOCK_MS) || byT[s.t] >= 3;
+    (isBlock ? blocks : precise).push(s);
+  }
+  return { precise, blocks };
+}
+
 export async function hrForActivity(act, S) {
-  const pad = 60e3;
-  const samples = await query('hr', act.start - pad, (act.end || act.start) + pad);
-  return { samples, stats: hrStats(samples, hrMaxFrom(S)) };
+  const pad = 60e3, end = act.end || act.start;
+  const around = await query('hr', act.start - 3600e3, end + pad);
+  const { precise, blocks } = splitPrecise(around);
+  const inAct = precise.filter((s) => s.t >= act.start - pad && s.t <= end + pad);
+  if (inAct.length >= 3) return { samples: inAct, stats: hrStats(inAct, hrMaxFrom(S)) };
+  // só blocos de 1 hora: dá para estimar a faixa de FC, mas não zonas, gráfico nem FC por volta
+  const blk = blocks.filter((s) => s.t <= end && (s.t2 || s.t + 3600e3) >= act.start);
+  if (!blk.length) return { samples: [], stats: null };
+  const v = blk.map((s) => s.v);
+  return { samples: [], stats: { approx: true, avg: Math.round(v.reduce((a, x) => a + x, 0) / v.length),
+    max: Math.round(Math.max(...v)), min: Math.round(Math.min(...v)), n: v.length, zoneSec: [0, 0, 0, 0, 0, 0], load: null } };
 }
