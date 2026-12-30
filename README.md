@@ -2,6 +2,14 @@
 
 PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem rede social, sem conta, sem servidor: todos os dados ficam no iPhone.
 
+## 0.5.2: maré mais clara e vídeo sem enjoo
+
+- **Gráfico de maré:** mostra hoje e amanhã com o dia escrito, a noite sombreada, linhas tracejadas no nascer e no pôr do sol e uma linha vermelha no momento atual com a altura da maré e se está enchendo ou vazando. A linha anda sozinha enquanto a tela fica aberta.
+- **Vídeo 3D em sobrevoo:** a câmera enquadra o trecho do trajeto ao redor do atleta ocupando a tela, com mais zoom. O rumo só muda de vez em quando (alinha o eixo do trecho com a tela, ignora curvas pequenas e não gira na volta de um bate-e-volta), com uma deriva lenta e suave.
+- **Paradas nas fotos:** a câmera se aproxima do ponto, mostra a foto ou gira a 360 e volta ao sobrevoo.
+- **Marcador do atleta:** um ponto branco com borda vermelha na ponta do caminho, visível mesmo quando ele passa por cima de um trecho já percorrido.
+- Correção: a revisão de uma atividade com um único trecho mostrava "Dividir em 1 atividades".
+
 ## 0.5.1: navegação mais simples
 
 - **Tela inicial:** card de **previsão do tempo** no grupo Em terra e card de **vento, ondas, maré e temperatura da água** no grupo Na água, com o local do GPS. Tocando no card: previsão completa (próximas horas e dias, ou vento/ondas hora a hora e gráfico de marés) e opção de **ver outro local** (busca pelo nome ou escolha no mapa) antes de ir para lá

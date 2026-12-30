@@ -28,7 +28,7 @@ function style(kind) {
   if (ov) { base.tiles = [ov.base]; dem.tiles = [ov.dem]; }
   return {
     version: 8,
-    sources: { base: { type: 'raster', tileSize: 256, ...base }, dem, dem2: { ...dem }, ghost: { type: 'geojson', data: EMPTY }, done: { type: 'geojson', data: EMPTY }, pois: { type: 'geojson', data: EMPTY } },
+    sources: { base: { type: 'raster', tileSize: 256, ...base }, dem, dem2: { ...dem }, ghost: { type: 'geojson', data: EMPTY }, done: { type: 'geojson', data: EMPTY }, me: { type: 'geojson', data: EMPTY }, pois: { type: 'geojson', data: EMPTY } },
     layers: [
       { id: 'base', type: 'raster', source: 'base' },
       { id: 'hill', type: 'hillshade', source: 'dem2', paint: { 'hillshade-exaggeration': kind === 'sat' ? 0.15 : 0.35 } },
@@ -36,6 +36,9 @@ function style(kind) {
       { id: 'done-casing', type: 'line', source: 'done', paint: { 'line-color': '#ffffff', 'line-width': 11 }, layout: { 'line-cap': 'round', 'line-join': 'round' } },
       { id: 'done', type: 'line', source: 'done', paint: { 'line-color': '#ff6b35', 'line-width': 7 }, layout: { 'line-cap': 'round', 'line-join': 'round' } },
       { id: 'pois', type: 'circle', source: 'pois', paint: { 'circle-radius': 9, 'circle-color': ['get', 'c'], 'circle-stroke-color': '#fff', 'circle-stroke-width': 3 } },
+      // atleta: halo + ponto branco com borda, sempre por cima do caminho já desenhado
+      { id: 'me-halo', type: 'circle', source: 'me', paint: { 'circle-radius': 24, 'circle-color': '#ff6b35', 'circle-opacity': 0.3, 'circle-pitch-alignment': 'map' } },
+      { id: 'me', type: 'circle', source: 'me', paint: { 'circle-radius': 11, 'circle-color': '#ffffff', 'circle-stroke-color': '#ff3d00', 'circle-stroke-width': 5, 'circle-pitch-alignment': 'map' } },
     ],
     terrain: { source: 'dem', exaggeration: 1.35 },
   };
@@ -107,6 +110,7 @@ export async function makeVideo(act, opts, { onProgress, onFrame, signal, still 
     return { i: lo, lat: lerp(P[lo].lat, P[hi].lat, f), lon: lerp(P[lo].lon, P[hi].lon, f), t: P[lo].t != null ? lerp(P[lo].t, P[hi].t, f) : null,
       alt: alts[lo] != null && alts[hi] != null ? lerp(alts[lo], alts[hi], f) : alts[lo] };
   };
+  const APP = 1.4, DEP = 1.2; // aproximação e retorno da câmera em cada parada
   // paradas nas fotos, na ordem em que aparecem no trajeto
   const stops = [];
   if (opts.stops !== 'none') {
@@ -115,7 +119,7 @@ export async function makeVideo(act, opts, { onProgress, onFrame, signal, still 
       if (opts.stops === '360' && !m.is360) continue;
       let best = -1, bd = Infinity;
       for (let i = 0; i < P.length; i += Math.max(1, Math.floor(P.length / 4000))) { const d = dist(P[i], m); if (d < bd) { bd = d; best = i; } }
-      if (best >= 0 && bd < 250) stops.push({ m, d: cum[best], dur: m.is360 ? opts.spin + 1.2 : 3 });
+      if (best >= 0 && bd < 250) { const pd = m.is360 ? opts.spin + 1.2 : 3; stops.push({ m, d: cum[best], pd, dur: APP + pd + DEP }); }
     }
     stops.sort((a, b) => a.d - b.d);
   }
@@ -150,12 +154,89 @@ export async function makeVideo(act, opts, { onProgress, onFrame, signal, still 
     const lineOf = (d1) => { const out = []; for (let i = 0; i < P.length && cum[i] <= d1; i++) out.push([P[i].lon, P[i].lat]); const e = at(d1); out.push([e.lon, e.lat]); return out; };
     map.getSource('ghost').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: P.map((p) => [p.lon, p.lat]) } });
     map.getSource('pois').setData({ type: 'FeatureCollection', features: stops.map((s) => { const p = at(s.d); return { type: 'Feature', properties: { c: s.m.is360 ? '#4fc3a1' : '#1e90ff' }, geometry: { type: 'Point', coordinates: [p.lon, p.lat] } }; }) });
-    const bounds = P.reduce((b, p) => [[Math.min(b[0][0], p.lon), Math.min(b[0][1], p.lat)], [Math.max(b[1][0], p.lon), Math.max(b[1][1], p.lat)]], [[180, 90], [-180, -90]]);
-    const over = map.cameraForBounds(bounds, { padding: { top: H * 0.18 / pr, bottom: H * 0.28 / pr, left: 30, right: 30 } }) || { center: map.getCenter(), zoom: 13 };
-    const zFollow = Math.max(12.3, Math.min(16.2, 15.9 - Math.log2(Math.max(1, D / 1500)) * 0.75));
-    const look = Math.max(80, Math.min(700, D * 0.03));
-    let smoothB = bearing(at(0), at(look));
-    const camAt = (d, k = 0.08) => { const p = at(d), q = at(d + look); const b = dist(p, q) > 5 ? bearing(p, q) : smoothB; smoothB = angLerp(smoothB, b, k); return { center: [p.lon, p.lat], zoom: zFollow, pitch: 62, bearing: smoothB }; };
+    // ---------- Câmera de sobrevoo ----------
+    // Enquadra o trecho do trajeto ao redor do atleta (ocupando a tela), com rumo estável
+    // que só muda de vez em quando, para não girar a cada curva.
+    const vw = W / pr, vh = H / pr;
+    const PAD = { top: vh * 0.16, bottom: vh * 0.30, left: 16, right: 16 };
+    const availW = vw - 32 - 40, availH = (vh - PAD.top - PAD.bottom) * 0.82;
+    const PITCH = 48;
+    const lat0 = P[0].lat, lon0 = P[0].lon, kx = Math.cos(lat0 * RAD) * 111320, ky = 110540;
+    const XY = (p) => [(p.lon - lon0) * kx, (p.lat - lat0) * ky];
+    const LL = (x, y) => ({ lon: lon0 + x / kx, lat: lat0 + y / ky });
+    const rot = ([x, y], b) => { const c = Math.cos(b * RAD), n = Math.sin(b * RAD); return [x * c - y * n, x * n + y * c]; };
+    const unrot = ([sx, sy], b) => { const c = Math.cos(b * RAD), n = Math.sin(b * RAD); return [sx * c + sy * n, -sx * n + sy * c]; };
+    const zFit = (ex, ey, lat) => { const k = 40075016.686 * Math.cos(lat * RAD) / 512; return Math.min(Math.log2(k * availW / Math.max(ex, 1)), Math.log2(k * availH / Math.max(ey, 1))); };
+    const fit = (i0, i1, b) => { // enquadra P[i0..i1] no rumo b
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      const step = Math.max(1, Math.floor((i1 - i0) / 300));
+      for (let i = i0; i <= i1; i += step) { const [sx, sy] = rot(XY(P[i]), b); if (sx < x0) x0 = sx; if (sx > x1) x1 = sx; if (sy < y0) y0 = sy; if (sy > y1) y1 = sy; }
+      const c = LL(...unrot([(x0 + x1) / 2, (y0 + y1) / 2], b));
+      return { lat: c.lat, lon: c.lon, zoom: Math.max(10.5, Math.min(17.2, zFit(x1 - x0, y1 - y0, c.lat))) };
+    };
+    const idxAt = (d) => { let lo = 0, hi = cum.length - 1; d = Math.max(0, Math.min(D, d)); while (hi - lo > 1) { const m = (lo + hi) >> 1; if (cum[m] <= d) lo = m; else hi = m; } return lo; };
+    // rumo: revisto a cada ~7 s de vídeo. Alinha o eixo principal do trecho à frente com o
+    // lado comprido da tela (ida e volta não gira o mapa), ignora mudanças < 30° e gira no máximo 70°.
+    const keyGap = Math.max(D / 12, D * 7 / Math.max(7, opts.seconds));
+    const portrait = H >= W;
+    const axisAt = (d0, d1) => { // ângulo do eixo principal (0–180°, a partir do norte)
+      let n = 0, mx = 0, my = 0; const pts = [];
+      for (let i = idxAt(d0); i <= idxAt(d1); i++) { const q = XY(P[i]); pts.push(q); mx += q[0]; my += q[1]; n++; }
+      if (n < 3) return null;
+      mx /= n; my /= n; let sxx = 0, syy = 0, sxy = 0;
+      for (const [x, y] of pts) { sxx += (x - mx) ** 2; syy += (y - my) ** 2; sxy += (x - mx) * (y - my); }
+      if (sxx + syy < 400) return null; // trecho parado ou minúsculo
+      const th = 0.5 * Math.atan2(2 * sxy, sxx - syy); // a partir do leste, anti-horário
+      return ((90 - th / RAD) % 180 + 180) % 180;
+    };
+    const keys = [];
+    for (let kd = 0; kd <= D + 1e-6; kd += keyGap) {
+      let ax = axisAt(Math.max(0, kd - keyGap * 0.3), Math.min(D, kd + keyGap * 1.6));
+      if (ax != null && !portrait) ax += 90;
+      const prev = keys.length ? keys.at(-1).b : null;
+      if (ax == null) { keys.push({ d: kd, b: prev ?? bearing(P[0], at(D * 0.3)) }); continue; }
+      if (prev == null) { const fwd = bearing(at(kd), at(Math.min(D, kd + keyGap))); const c = [ax, ax + 180]; keys.push({ d: kd, b: c.reduce((x, y) => (Math.abs(((((y - fwd) % 360) + 540) % 360) - 180) < Math.abs(((((x - fwd) % 360) + 540) % 360) - 180) ? y : x)) }); continue; }
+      let best = prev, bd = 999;
+      for (const c of [ax, ax + 180]) { const dl = ((((c - prev) % 360) + 540) % 360) - 180; if (Math.abs(dl) < Math.abs(bd)) { bd = dl; best = c; } }
+      keys.push({ d: kd, b: Math.abs(bd) < 30 ? prev : prev + Math.max(-70, Math.min(70, bd)) });
+    }
+    const TRANS = keyGap * 0.45; // giro suave antes de cada novo rumo
+    // leve deriva lenta (±10°, ~25 s por ciclo) para dar sensação de sobrevoo, sem enjoar
+    const drift = (d) => 10 * Math.sin((2 * Math.PI * (d / D) * opts.seconds) / 25);
+    const bearingAt = (d) => baseBearing(d) + drift(d);
+    const baseBearing = (d) => {
+      let k = 0; while (k < keys.length - 1 && keys[k + 1].d <= d) k++;
+      const nx = keys[k + 1];
+      if (nx && d > nx.d - TRANS) return angLerp(keys[k].b, nx.b, ease((d - (nx.d - TRANS)) / TRANS));
+      return keys[k].b;
+    };
+    const win = Math.max(450, Math.min(6000, D * 0.22));
+    const K = 360, raw = [];
+    for (let k = 0; k <= K; k++) {
+      const d = D * k / K, b = bearingAt(d);
+      raw.push(fit(idxAt(d - win * 0.4), Math.max(idxAt(d - win * 0.4) + 1, idxAt(d + win * 0.6) + 1), b));
+    }
+    const sig = 9, sm = raw.map((_, k) => { let wsum = 0, la = 0, lo = 0, z = 0;
+      for (let j = Math.max(0, k - 3 * sig); j <= Math.min(K, k + 3 * sig); j++) { const wv = Math.exp(-((j - k) ** 2) / (2 * sig * sig)); wsum += wv; la += raw[j].lat * wv; lo += raw[j].lon * wv; z += raw[j].zoom * wv; }
+      return { lat: la / wsum, lon: lo / wsum, zoom: z / wsum }; });
+    const fly = (d) => {
+      const f = Math.max(0, Math.min(K, (d / D) * K)), k = Math.min(K - 1, Math.floor(f)), u = f - k;
+      const b = bearingAt(d);
+      let lat = lerp(sm[k].lat, sm[k + 1].lat, u), lon = lerp(sm[k].lon, sm[k + 1].lon, u), zoom = lerp(sm[k].zoom, sm[k + 1].zoom, u);
+      // garante o atleta dentro da área visível
+      const mpp = 40075016.686 * Math.cos(lat * RAD) / (512 * 2 ** zoom), p = at(d);
+      const [cx, cy] = rot(XY({ lat, lon }), b), [px, py] = rot(XY(p), b);
+      const hx = availW / 2 * mpp * 0.9, hy = availH / 2 * mpp * 0.9;
+      const nx = Math.max(px - hx, Math.min(px + hx, cx)), ny = Math.max(py - hy, Math.min(py + hy, cy));
+      if (nx !== cx || ny !== cy) { const c = LL(...unrot([nx, ny], b)); lat = c.lat; lon = c.lon; }
+      return { center: [lon, lat], zoom, pitch: PITCH, bearing: b, padding: PAD };
+    };
+    const overCam = (b) => { const c = fit(0, P.length - 1, b); return { center: [c.lon, c.lat], zoom: c.zoom - 0.15, pitch: 30, bearing: b, padding: PAD }; };
+    const closeCam = (d) => { const c = fly(d), p = at(d); return { center: [p.lon, p.lat], zoom: Math.min(17.6, Math.max(c.zoom + 2.2, 15.5)), pitch: 58, bearing: c.bearing, padding: PAD }; };
+    const mix = (a, b, e) => ({ center: [lerp(a.center[0], b.center[0], e), lerp(a.center[1], b.center[1], e)], zoom: lerp(a.zoom, b.zoom, e),
+      pitch: lerp(a.pitch, b.pitch, e), bearing: angLerp(a.bearing, b.bearing, e), padding: PAD });
+    const setMe = (d) => { const p = at(d); map.getSource('me').setData({ type: 'Feature', properties: {}, geometry: { type: 'Point', coordinates: [p.lon, p.lat] } }); };
+    const setDone = (d) => map.getSource('done').setData(d <= 0 ? EMPTY : { type: 'Feature', geometry: { type: 'LineString', coordinates: lineOf(d) } });
 
     const render = async (cam) => {
       map.jumpTo(cam);
@@ -165,8 +246,8 @@ export async function makeVideo(act, opts, { onProgress, onFrame, signal, still 
     // pré-carrega as imagens do caminho (deixa a gravação mais rápida e sem buracos)
     if (!still) {
       const N = 24;
-      for (let k = 0; k <= N; k++) { if (signal && signal.aborted) throw new Error('cancelado'); await render(camAt(D * k / N, 1)); onProgress && onProgress(0.15 * k / N, 'Carregando o mapa 3D…'); }
-      smoothB = bearing(at(0), at(look));
+      const pre = [overCam(bearingAt(0)), ...Array.from({ length: N + 1 }, (_, k) => fly(D * k / N)), ...stops.map((st) => closeCam(st.d))];
+      for (let k = 0; k < pre.length; k++) { if (signal && signal.aborted) throw new Error('cancelado'); await render(pre[k]); onProgress && onProgress(0.15 * (k + 1) / pre.length, 'Carregando o mapa 3D…'); }
     }
 
     // tela final (2D) onde tudo é composto
@@ -240,56 +321,64 @@ export async function makeVideo(act, opts, { onProgress, onFrame, signal, still 
       const s = seg[k], u = Math.min(1, tt / s.dur);
       g.clearRect(0, 0, W, H);
       if (s.kind === 'intro') {
-        // de cima, vendo o trajeto todo, até a câmera de acompanhamento no início
-        const c1 = camAt(0, 1), e = ease(Math.max(0, (u - 0.25) / 0.75));
-        map.getSource('done').setData(EMPTY);
-        await render({ center: [lerp(over.center.lng ?? over.center[0], c1.center[0], e), lerp(over.center.lat ?? over.center[1], c1.center[1], e)],
-          zoom: lerp(over.zoom, c1.zoom, e), pitch: lerp(20, c1.pitch, e), bearing: angLerp(0, c1.bearing, e) });
+        // trajeto inteiro de cima, descendo até o sobrevoo do início
+        const e = ease(Math.max(0, (u - 0.25) / 0.75));
+        setDone(0); setMe(0);
+        await render(mix(overCam(bearingAt(0)), fly(0), e));
         g.drawImage(map.getCanvas(), 0, 0, W, H); overlay(0, 'intro');
         frozen = null;
       } else if (s.kind === 'travel') {
         const d = lerp(s.d0, s.d1, u);
-        map.getSource('done').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: lineOf(d) } });
-        await render(camAt(d));
+        setDone(d); setMe(d);
+        await render(fly(d));
         g.drawImage(map.getCanvas(), 0, 0, W, H); overlay(d, 'travel');
         frozen = null;
       } else if (s.kind === 'stop') {
         const st = s.stop;
-        if (!frozen) {
-          map.getSource('done').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: lineOf(st.d) } });
-          await render(camAt(st.d));
-          frozen = await createImageBitmap(map.getCanvas());
-          if (st.m.is360) await pano.load(st.m.blob);
-        }
-        g.drawImage(frozen, 0, 0, W, H);
-        const fadeT = 0.6, a = Math.min(1, tt / fadeT, (s.dur - tt) / fadeT);
-        g.globalAlpha = Math.max(0, a);
-        if (st.m.is360) {
-          const lap = opts.spin, yaw = 2 * Math.PI * Math.max(0, Math.min(1, (tt - 0.6) / lap));
-          pano.draw(yaw); g.drawImage(pano.canvas, 0, 0, W, H);
+        if (tt < APP || tt >= APP + st.pd) {
+          // aproxima do ponto da foto / volta ao sobrevoo
+          const e = tt < APP ? ease(tt / APP) : 1 - ease((tt - APP - st.pd) / DEP);
+          setDone(st.d); setMe(st.d);
+          await render(mix(fly(st.d), closeCam(st.d), e));
+          g.drawImage(map.getCanvas(), 0, 0, W, H); overlay(st.d, 'travel');
+          if (frozen && tt >= APP + st.pd) { frozen.close && frozen.close(); frozen = null; }
         } else {
-          const im = await getImg(st);
-          const z = 1 + 0.08 * u, r = Math.max(W / im.width, H / im.height) * z;
-          g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
-          g.drawImage(im, (W - im.width * r) / 2, (H - im.height * r) / 2, im.width * r, im.height * r);
+          const pt = tt - APP;
+          if (!frozen) {
+            setDone(st.d); setMe(st.d);
+            await render(closeCam(st.d));
+            frozen = await createImageBitmap(map.getCanvas());
+            if (st.m.is360) await pano.load(st.m.blob);
+          }
+          g.drawImage(frozen, 0, 0, W, H);
+          const fadeT = 0.6, a = Math.min(1, pt / fadeT, (st.pd - pt) / fadeT);
+          g.globalAlpha = Math.max(0, a);
+          if (st.m.is360) {
+            const lap = opts.spin, yaw = 2 * Math.PI * Math.max(0, Math.min(1, (pt - 0.6) / lap));
+            pano.draw(yaw); g.drawImage(pano.canvas, 0, 0, W, H);
+          } else {
+            const im = await getImg(st);
+            const z = 1 + 0.08 * (pt / st.pd), r = Math.max(W / im.width, H / im.height) * z;
+            g.fillStyle = '#000'; g.fillRect(0, 0, W, H);
+            g.drawImage(im, (W - im.width * r) / 2, (H - im.height * r) / 2, im.width * r, im.height * r);
+          }
+          g.globalAlpha = 1;
+          overlay(st.d, 'stop');
+          // legenda da foto
+          g.globalAlpha = Math.max(0, a);
+          g.fillStyle = 'rgba(0,0,0,.55)'; roundRect(g, 40 * S, H - 190 * S, W - 80 * S, 120 * S, 24 * S); g.fill();
+          g.fillStyle = '#fff'; g.font = F(34); g.textBaseline = 'top';
+          g.fillText(`${st.m.is360 ? '🌐 ' : '📷 '}${st.m.title || (st.m.is360 ? 'Foto 360' : 'Foto')}`, 70 * S, H - 168 * S, W - 140 * S);
+          g.font = F(24, 500); g.fillStyle = 'rgba(255,255,255,.8)';
+          g.fillText(`${distLabel(st.d)}${st.m.t ? ' · ' + new Date(st.m.t).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : ''}`, 70 * S, H - 118 * S, W - 140 * S);
+          g.globalAlpha = 1;
         }
-        g.globalAlpha = 1;
-        overlay(st.d, 'stop');
-        // legenda da foto
-        g.globalAlpha = Math.max(0, a);
-        g.fillStyle = 'rgba(0,0,0,.55)'; roundRect(g, 40 * S, H - 190 * S, W - 80 * S, 120 * S, 24 * S); g.fill();
-        g.fillStyle = '#fff'; g.font = F(34); g.textBaseline = 'top';
-        g.fillText(`${st.m.is360 ? '🌐 ' : '📷 '}${st.m.title || (st.m.is360 ? 'Foto 360' : 'Foto')}`, 70 * S, H - 168 * S, W - 140 * S);
-        g.font = F(24, 500); g.fillStyle = 'rgba(255,255,255,.8)';
-        g.fillText(`${distLabel(st.d)}${st.m.t ? ' · ' + new Date(st.m.t).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }) : ''}`, 70 * S, H - 118 * S, W - 140 * S);
-        g.globalAlpha = 1;
-        if (tt + 1 / FPS >= s.dur && frozen) { frozen.close && frozen.close(); frozen = null; }
       } else {
-        // final: afasta e mostra o trajeto inteiro
-        const c0 = camAt(D, 0), e = ease(Math.min(1, u / 0.7));
+        // final: afasta e mostra o trajeto inteiro, sem girar
+        const e = ease(Math.min(1, u / 0.7));
         map.getSource('done').setData({ type: 'Feature', geometry: { type: 'LineString', coordinates: P.map((p) => [p.lon, p.lat]) } });
-        await render({ center: [lerp(c0.center[0], over.center.lng ?? over.center[0], e), lerp(c0.center[1], over.center.lat ?? over.center[1], e)],
-          zoom: lerp(c0.zoom, over.zoom, e), pitch: lerp(c0.pitch, 35, e), bearing: angLerp(c0.bearing, 0, e) });
+        setMe(D);
+        await render(mix(fly(D), overCam(bearingAt(D)), e));
         g.drawImage(map.getCanvas(), 0, 0, W, H); overlay(D, 'outro');
       }
       if (still) {

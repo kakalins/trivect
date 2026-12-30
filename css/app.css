@@ -349,3 +349,11 @@ label.btn.disabled { opacity: .4; pointer-events: none; }
 .day .dn { text-transform: capitalize; font-weight: 600; } .day .di { font-size: 22px; } .day .dr { color: #5ac8fa; font-size: 13px; } .day .dt small { color: var(--muted); }
 .tides { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin-top: 8px; }
 .tide { background: var(--card); border-radius: 12px; padding: 8px; display: flex; flex-direction: column; align-items: center; font-size: 13px; } .tide.alta b { color: #5ac8fa; } .tide.baixa b { color: var(--warn); } .tide small { color: var(--muted); }
+
+/* 0.5.2 — gráfico de maré */
+.tide-chart { height: 210px; }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: center; }
+.legend .lg { display: inline-block; width: 14px; height: 10px; border-radius: 2px; margin-right: -8px; vertical-align: middle; }
+.legend .lg.now { background: #e53935; width: 3px; }
+.legend .lg.sun { border-left: 2px dashed #f0a020; width: 2px; }
+.legend .lg.night { background: rgba(40,50,90,.3); }

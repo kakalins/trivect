@@ -17,7 +17,7 @@ import * as N from './nautical.js';
 import * as V from './video3d.js';
 import * as W from './weather.js';
 
-const VERSION = '0.5.1';
+const VERSION = '0.5.2';
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -544,7 +544,8 @@ async function showSeaWeather() {
     const mAt = (t) => (m ? Hm.time.indexOf(t) : -1);
     $('#swBody').innerHTML = `
       <div class="wx-big"><span>${arrow(c.wind_direction_10m + 180, 44)}</span><b>${Math.round(c.wind_speed_10m)}<small> nós</small></b><div>Vento de ${N.dirName(c.wind_direction_10m)} (${Math.round(c.wind_direction_10m)}°)<small>rajadas de ${Math.round(c.wind_gusts_10m)} nós${m && m.current ? ` · ondas ${G.num(m.current.wave_height, 1)} m a cada ${Math.round(m.current.wave_period)} s · água ${Math.round(m.current.sea_surface_temperature)}°` : ''}</small></div></div>
-      ${hasTide ? `<h3>Maré (estimativa)</h3><canvas id="tideChart" class="chart"></canvas>
+      ${hasTide ? `<h3>Maré (estimativa)</h3><canvas id="tideChart" class="chart tide-chart"></canvas>
+        <p class="hint legend"><i class="lg now"></i> agora <i class="lg sun"></i> nascer e pôr do sol <i class="lg night"></i> noite</p>
         <div class="tides">${tides.map((e) => `<div class="tide ${e.kind}"><b>${e.kind === 'alta' ? '⬆ Alta' : '⬇ Baixa'}</b><span>${e.time.slice(8, 10)}/${e.time.slice(5, 7)} ${e.time.slice(11, 16)}</span><small>${G.num(e.h, 2)} m</small></div>`).join('')}</div>
         <p class="hint">Estimativa de modelo global, de hora em hora: não serve para navegação nem para passar em canais e barras rasas. Confira a tábua de marés oficial da Marinha (DHN) para o seu porto.</p>` : ''}
       <h3>Próximas horas</h3>
@@ -553,9 +554,11 @@ async function showSeaWeather() {
           <td>${q >= 0 && Hm.wave_height[q] != null ? `${G.num(Hm.wave_height[q], 1)} m <small>${Math.round(Hm.wave_period[q] || 0)} s</small>` : '—'}</td><td>${Hw.precipitation_probability[i] ?? 0}%</td></tr>`; }).join('')}</tbody></table>
       <p class="hint">A seta mostra para onde o vento sopra; a sigla, de onde ele vem. Linhas em destaque: rajadas de 25 nós ou mais. Pôr do sol hoje às ${w.daily.sunset[0].slice(11, 16)}. Confira sempre os avisos da Marinha antes de sair. Fonte: Open-Meteo${staleNote(w)}.</p>`;
     if (hasTide) {
-      const xs = [], ys = [];
-      for (let k = 0; k < 48 && j0 + k < Hm.time.length; k++) { xs.push(k); ys.push(Hm.sea_level_height_msl[j0 + k]); }
-      drawChart($('#tideChart'), xs, ys, '#1e90ff', 'm', 'h');
+      const cv = $('#tideChart');
+      const draw = () => drawTideChart(cv, Hm, m.utc_offset_seconds, w.daily);
+      draw();
+      // Mantém a linha "agora" andando enquanto a tela estiver aberta.
+      const tm = setInterval(() => { if (!document.body.contains(cv)) clearInterval(tm); else draw(); }, 60000);
     }
   } catch (e) { $('#swBody').innerHTML = '<p class="hint warn">Não foi possível carregar a previsão. Verifique a internet.</p>'; }
 }
@@ -1241,7 +1244,7 @@ async function reviewActivity(act, manual = false) {
       <canvas id="rvChart" class="chart" style="margin:8px 14px;width:auto"></canvas>
       <div class="scroll-pad" id="rvParts">${rows()}</div>
       <div class="full-foot wrap">
-        <button id="rvSplit" class="primary">✂ Dividir em ${parts.length} atividades</button>
+        <button id="rvSplit" class="primary">${parts.length > 1 ? `✂ Dividir em ${parts.length} atividades` : `Salvar como ${typeById(parts[0].type).label.toLowerCase()}`}</button>
         <button id="rvAll" class="ghost">Tudo como ${h(typeById(dom).label.toLowerCase())}</button>
         <button id="rvKeep" class="ghost">Manter como gravei</button>
       </div>`);
@@ -1717,6 +1720,95 @@ function drawDetailChart() {
   if (chartMode === 'alt') { ys = G.smoothAlt(a.points); color = '#4fc3a1'; unit = 'm'; }
   else { ys = G.speedSeries(a.points).map((v) => (v == null ? null : speedUnitValue(a.type, v))); color = '#ff6b35'; unit = speedUnitLabel(a.type); }
   drawChart(cv, xs, ys, color, unit, typeById(a.type).dist);
+}
+
+// Gráfico de maré: hoje 00h até amanhã 24h (hora local do lugar), com dias,
+// noite sombreada, linhas de nascer/pôr do sol e a linha do momento atual.
+const WEEK = ['dom', 'seg', 'ter', 'qua', 'qui', 'sex', 'sáb'];
+function hoursOf(s) { return Date.parse(s.slice(0, 16) + 'Z') / 3600000; }
+function drawTideChart(cv, Hm, offSec, daily) {
+  const dpr = window.devicePixelRatio || 1;
+  const Wd = cv.clientWidth || 320, Ht = cv.clientHeight || 200;
+  cv.width = Wd * dpr; cv.height = Ht * dpr;
+  const c = cv.getContext('2d');
+  c.scale(dpr, dpr); c.clearRect(0, 0, Wd, Ht);
+  const cs = getComputedStyle(document.body);
+  const fg = cs.getPropertyValue('--muted').trim() || '#999';
+  const txt = cs.getPropertyValue('--fg').trim() || '#222';
+  const font = (px, b) => `${b ? '600 ' : ''}${px}px -apple-system, system-ui, sans-serif`;
+  const nowLocal = new Date(Date.now() + (offSec || 0) * 1000).toISOString();
+  const day0 = nowLocal.slice(0, 10);
+  const t0 = hoursOf(day0 + 'T00:00'), t1 = t0 + 48;
+  const pts = [];
+  Hm.time.forEach((t, i) => { const x = hoursOf(t), v = Hm.sea_level_height_msl[i]; if (x >= t0 && x <= t1 && v != null) pts.push([x, v]); });
+  c.fillStyle = fg; c.font = font(11);
+  if (pts.length < 2) { c.fillText('Sem dados de maré para hoje', 10, Ht / 2); return; }
+  let lo = Math.min(...pts.map((p) => p[1])), hi = Math.max(...pts.map((p) => p[1]));
+  if (hi - lo < 0.05) { hi += 0.1; lo -= 0.1; }
+  const pad = (hi - lo) * 0.12; lo -= pad; hi += pad;
+  const L0 = 34, R0 = 8, T0 = 22, B0 = 20;
+  const X = (x) => L0 + ((x - t0) / 48) * (Wd - L0 - R0);
+  const Y = (y) => T0 + (1 - (y - lo) / (hi - lo)) * (Ht - T0 - B0);
+  const yTop = T0, yBot = Ht - B0;
+  // Noite sombreada e linhas do sol
+  const sr = (daily.sunrise || []).map(hoursOf), ss = (daily.sunset || []).map(hoursOf);
+  const darkUi = /^#?[c-fC-F]/.test(txt.replace('#', '')) || txt.startsWith('rgb(2');
+  c.fillStyle = darkUi ? 'rgba(0,0,0,.38)' : 'rgba(40,50,90,.16)';
+  const nightFrom = [t0], nightTo = [];
+  for (let d = 0; d < 3; d++) { if (sr[d] != null) nightTo.push(sr[d]); if (ss[d] != null) nightFrom.push(ss[d]); }
+  for (let k = 0; k < nightFrom.length; k++) {
+    const a = Math.max(t0, nightFrom[k]), b = Math.min(t1, nightTo[k] ?? t1);
+    if (b > a) c.fillRect(X(a), yTop, X(b) - X(a), yBot - yTop);
+  }
+  c.setLineDash([3, 3]); c.lineWidth = 1; c.strokeStyle = '#f0a020'; c.fillStyle = '#d08a10'; c.font = font(9);
+  for (const [arr, icon] of [[sr, '☀↑'], [ss, '☀↓']]) for (const x of arr) {
+    if (x < t0 || x > t1) continue;
+    c.beginPath(); c.moveTo(X(x), yTop); c.lineTo(X(x), yBot); c.stroke();
+    const hh = new Date(x * 3600000).toISOString().slice(11, 16);
+    const lab = `${icon} ${hh}`, wv = c.measureText(lab).width;
+    c.fillText(lab, Math.min(Wd - R0 - wv, Math.max(L0, X(x) - wv / 2)), yBot - 3);
+  }
+  c.setLineDash([]);
+  // Meia-noite e rótulos dos dias
+  c.strokeStyle = fg; c.globalAlpha = 0.5;
+  c.beginPath(); c.moveTo(X(t0 + 24), 4); c.lineTo(X(t0 + 24), yBot); c.stroke(); c.globalAlpha = 1;
+  c.fillStyle = txt; c.font = font(11, true);
+  for (let d = 0; d < 2; d++) {
+    const dt = new Date((t0 + 24 * d) * 3600000);
+    const lab = `${d === 0 ? 'Hoje' : 'Amanhã'} · ${WEEK[dt.getUTCDay()]} ${String(dt.getUTCDate()).padStart(2, '0')}/${String(dt.getUTCMonth() + 1).padStart(2, '0')}`;
+    c.fillText(lab, X(t0 + 24 * d) + 4, 14);
+  }
+  // Curva
+  c.beginPath(); pts.forEach(([x, v], i) => (i ? c.lineTo(X(x), Y(v)) : c.moveTo(X(x), Y(v))));
+  c.strokeStyle = '#1e90ff'; c.lineWidth = 2; c.stroke();
+  c.lineTo(X(pts.at(-1)[0]), yBot); c.lineTo(X(pts[0][0]), yBot); c.closePath();
+  c.globalAlpha = 0.16; c.fillStyle = '#1e90ff'; c.fill(); c.globalAlpha = 1;
+  // Eixos
+  c.fillStyle = fg; c.font = font(10);
+  c.fillText(`${G.num(hi - pad, 1)} m`, 2, Y(hi - pad) + 4);
+  c.fillText(`${G.num(lo + pad, 1)} m`, 2, Y(lo + pad) + 4);
+  for (let hh = 0; hh <= 48; hh += 6) {
+    const lab = `${String(hh % 24).padStart(2, '0')}h`, wv = c.measureText(lab).width;
+    c.fillText(lab, Math.min(Wd - R0 - wv, Math.max(L0 - 4, X(t0 + hh) - wv / 2)), Ht - 5);
+  }
+  // Agora
+  const tn = hoursOf(nowLocal);
+  if (tn >= t0 && tn <= t1) {
+    let v = null;
+    for (let i = 1; i < pts.length; i++) if (pts[i][0] >= tn) { const [xa, va] = pts[i - 1], [xb, vb] = pts[i]; v = va + ((vb - va) * (tn - xa)) / (xb - xa || 1); break; }
+    c.strokeStyle = '#e53935'; c.lineWidth = 2;
+    c.beginPath(); c.moveTo(X(tn), yTop); c.lineTo(X(tn), yBot); c.stroke();
+    if (v != null) {
+      c.fillStyle = '#e53935'; c.beginPath(); c.arc(X(tn), Y(v), 5, 0, 7); c.fill();
+      c.strokeStyle = '#fff'; c.lineWidth = 1.5; c.stroke();
+      const rising = (() => { const k = pts.findIndex((p) => p[0] >= tn); return k > 0 && pts[k][1] > pts[k - 1][1]; })();
+      const lab = `agora ${nowLocal.slice(11, 16)} · ${G.num(v, 2)} m ${rising ? '↑ enchendo' : '↓ vazando'}`;
+      c.font = font(11, true); const wv = c.measureText(lab).width + 10;
+      const bx = Math.min(Wd - R0 - wv, Math.max(L0, X(tn) - wv / 2)), by = Y(v) < T0 + 30 ? Y(v) + 10 : Y(v) - 26;
+      c.fillStyle = '#e53935'; c.beginPath(); c.roundRect ? c.roundRect(bx, by, wv, 18, 9) : c.rect(bx, by, wv, 18); c.fill();
+      c.fillStyle = '#fff'; c.fillText(lab, bx + 5, by + 13);
+    }
+  }
 }
 
 function drawChart(cv, xs, ys, color, unit, xUnit, hl) {

@@ -1,6 +1,6 @@
 // Service worker do Trivect: deixa o app abrir sem internet e guarda os mapas já vistos.
 // Ao publicar uma versão nova, mude VERSION.
-const VERSION = 'trivect-v0.5.1';
+const VERSION = 'trivect-v0.5.2';
 const TILE_CACHE = 'trivect-tiles-v1';
 const TILE_MAX = 5000;
 
