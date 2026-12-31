@@ -1,6 +1,6 @@
 // Trivect — interface principal (Fase 2)
 import * as db from './db.js';
-import { TYPES, typeById, splitLenFor } from './types.js';
+import { TYPES, typeById, splitLenFor, typeSvg } from './types.js';
 import * as G from './geo.js';
 import { Recorder } from './recorder.js';
 import * as voice from './voice.js';
@@ -17,7 +17,7 @@ import * as N from './nautical.js';
 import * as V from './video3d.js';
 import * as W from './weather.js';
 
-const VERSION = '0.5.2';
+const VERSION = '0.6.0';
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 const h = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -88,6 +88,36 @@ const TILE_URL = {
   topo: (z, x, y) => `https://${'abc'[(x + y) % 3]}.tile.opentopomap.org/${z}/${x}/${y}.png`,
   sat: (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`,
 };
+// Miniatura do trajeto: mosaico de blocos do mapa (cacheados pelo app) + linha em SVG por cima
+const THUMB = 84;
+function routeThumb(track, t, cat) {
+  if (!track || track.length < 2) return `<span class="rthumb empty ${cat}">${typeSvg(t.id)}</span>`;
+  const merc = (lat, lon) => { const s = Math.sin((Math.max(-85, Math.min(85, lat)) * Math.PI) / 180);
+    return [(lon + 180) / 360, 0.5 - Math.log((1 + s) / (1 - s)) / (4 * Math.PI)]; };
+  const pts = track.map(([la, lo]) => merc(la, lo));
+  let x0 = 1, x1 = 0, y0 = 1, y1 = 0;
+  for (const [x, y] of pts) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+  // blocos de 256 px mostrados a 128 px (nítidos na tela Retina); trajeto ocupa ~72% da miniatura
+  const span = Math.max(x1 - x0, y1 - y0, 1e-7);
+  const z = Math.max(3, Math.min(17, Math.floor(Math.log2((THUMB * 0.72) / (128 * span)))));
+  const W = 128 * 2 ** z; // tamanho do mundo em px de tela nesse zoom
+  const cx = ((x0 + x1) / 2) * W, cy = ((y0 + y1) / 2) * W, ox = cx - THUMB / 2, oy = cy - THUMB / 2;
+  const url = TILE_URL[S.baseLayer] || TILE_URL.ruas, n = 2 ** z;
+  let imgs = '';
+  for (let tx = Math.floor(ox / 128); tx <= Math.floor((ox + THUMB) / 128); tx++)
+    for (let ty = Math.floor(oy / 128); ty <= Math.floor((oy + THUMB) / 128); ty++) {
+      if (ty < 0 || ty >= n) continue;
+      imgs += `<img src="${url(z, ((tx % n) + n) % n, ty)}" style="left:${Math.round(tx * 128 - ox)}px;top:${Math.round(ty * 128 - oy)}px" loading="lazy" alt="" onerror="this.remove()">`;
+    }
+  const step = Math.max(1, Math.floor(pts.length / 160));
+  const line = pts.filter((_, i) => i % step === 0 || i === pts.length - 1).map(([x, y]) => `${(x * W - ox).toFixed(1)},${(y * W - oy).toFixed(1)}`).join(' ');
+  const [sx, sy] = line.split(' ')[0].split(','), [ex, ey] = line.split(' ').at(-1).split(',');
+  return `<span class="rthumb ${cat}">${imgs}<svg viewBox="0 0 ${THUMB} ${THUMB}" aria-hidden="true">
+    <polyline points="${line}" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" opacity=".9"/>
+    <polyline points="${line}" fill="none" stroke="${cat === 'water' ? '#6c4dff' : '#ff5a1f'}" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="${sx}" cy="${sy}" r="3.6" fill="#22c55e" stroke="#fff" stroke-width="1.5"/><circle cx="${ex}" cy="${ey}" r="3.6" fill="#ef4444" stroke="#fff" stroke-width="1.5"/></svg></span>`;
+}
+
 function baseLayers() {
   const o = { crossOrigin: true };
   return {
@@ -398,14 +428,18 @@ let preType = null; // atividade aberta antes de iniciar (null = tela inicial)
 let wxGen = 0;
 async function renderIdle() {
   if (preType) return renderPre();
-  const card = (t) => `<button class="act-card" data-type="${t.id}"><span class="ti">${t.icon}</span><span>${h(t.label)}</span></button>`;
+  const card = (t) => `<button class="act-card" data-type="${t.id}"><span class="ti">${typeSvg(t.id)}</span><span>${h(t.label)}</span></button>`;
+  const hr = new Date().getHours();
+  const greet = hr < 5 ? 'Boa noite' : hr < 12 ? 'Bom dia' : hr < 18 ? 'Boa tarde' : 'Boa noite';
+  const today = new Date().toLocaleDateString('pt-BR', { weekday: 'short', day: '2-digit', month: 'short' }).replace(/\./g, '');
   $('#rec-idle').innerHTML = `
+    <div class="hello"><span class="hello-av">${typeSvg('vela_oceano')}</span><span class="hello-tx"><b>${greet}!</b><small>Para onde vamos hoje?</small></span><span class="hello-date">${today}</span></div>
     <h3>Em terra</h3>
     <button class="wx-card" id="wxLand"><div class="wx-loading">🌤 Carregando a previsão…</div></button>
     <div class="act-grid">${TYPES.filter((x) => x.cat === 'foot').map(card).join('')}</div>
     <h3>Na água</h3>
     <button class="wx-card sea" id="wxSea"><div class="wx-loading">🌊 Carregando vento, ondas e maré…</div></button>
-    <div class="act-grid">${TYPES.filter((x) => x.cat === 'water').map(card).join('')}</div>
+    <div class="act-grid water">${TYPES.filter((x) => x.cat === 'water').map(card).join('')}</div>
     <button id="btnSosIdle" class="danger wide">🆘 SOS</button>
     ${isStandalone() ? '' : '<p class="hint warn">Instale o Trivect na Tela de Início (Compartilhar → Adicionar à Tela de Início). Usando só no Safari, o iPhone pode apagar os dados salvos.</p>'}`;
   $$('.act-card', $('#rec-idle')).forEach((b) => (b.onclick = () => { selType = b.dataset.type; S.lastType = selType; saveSettings(); preType = selType; renderPre(); }));
@@ -579,7 +613,7 @@ async function renderPre() {
     : '<p class="hint">Durante a gravação deixe o Trivect aberto: com a tela bloqueada o iPhone pausa o GPS. Use o <b>🌙 Modo bolso</b>.</p>';
   $('#rec-idle').innerHTML = `
     <button id="preBack" class="link-back">‹ Atividades</button>
-    <div class="pre-head"><span class="pre-ic">${t.icon}</span><h2>${h(t.label)}</h2></div>
+    <div class="pre-head"><span class="pre-ic">${typeSvg(t.id)}</span><h2>${h(t.label)}</h2></div>
     <button class="wx-card ${t.cat === 'water' ? 'sea' : ''}" id="preWx"><div class="wx-loading">Carregando previsão…</div></button>
     <div class="pre-gps" id="preGps">📡 Procurando GPS…</div>
     <label class="row route-row"><span>🧭 Seguir rota<small>Avisa por voz se você sair dela</small></span>
@@ -1255,7 +1289,7 @@ async function reviewActivity(act, manual = false) {
       parts.forEach((p) => L.polyline(act.points.slice(p.i0, p.i1 + 1).map(ll), { color: PART_COLORS[p.type] || '#888', weight: 6 }).addTo(lines));
       const xs = st.cum.map((x) => x / 1000);
       const ys = D.speeds(act.points).map((v) => v * 3.6);
-      drawChart($('#rvChart'), xs, ys, '#ff6b35', 'km/h', 'km');
+      drawChart($('#rvChart'), xs, ys, '#9d89ff', 'km/h', 'km');
     };
     draw();
     setTimeout(() => { m.invalidateSize(); m.fitBounds(lines.getBounds(), { padding: [20, 20] }); }, 50);
@@ -1435,11 +1469,12 @@ async function renderList() {
     if (m !== lastMonth) { html += `<h3 class="month">${h(m)}</h3>`; lastMonth = m; }
     const t = typeById(a.type);
     const [d, du] = distText(a.type, a.stats?.dist || 0);
-    html += `<button class="item" data-id="${h(a.id)}">
-      <span class="ti">${t.icon}</span>
+    html += `<button class="item act-item ${t.cat === 'water' ? 'water-act' : ''}" data-id="${h(a.id)}">
+      ${routeThumb(a.track, t, typeById(a.type).cat)}
       <span class="item-main"><b>${h(a.name)}</b><small>${G.fmtDate(a.start)} · ${G.fmtTime(a.start)}${a.source === 'gpx' ? ' · importada' : a.source === 'strava' ? ' · do Strava' : ''}</small></span>
-      <span class="item-stats"><b>${d} ${du}</b><small>${a.stats?.moving ? G.fmtDur(a.stats.moving) : ''}</small></span></button>`;
+      <span class="item-stats"><b>${d} ${du}</b><small class="dur"><span class="dur-ic">${typeSvg(t.id)}</span>${a.stats?.moving ? G.fmtDur(a.stats.moving) : '—'}</small></span></button>`;
   }
+  if (list.some((a) => a.track && a.track.length > 1)) html += `<p class="hint thumb-attr">Miniaturas: ${S.baseLayer === 'sat' ? '© Esri' : S.baseLayer === 'topo' ? '© OpenStreetMap · OpenTopoMap' : '© OpenStreetMap'}</p>`;
   el.innerHTML = html;
   $$('.item', el).forEach((b) => (b.onclick = () => openDetail(b.dataset.id)));
   $('#gpxIn').onchange = (e) => importGPX([...e.target.files]);
@@ -1718,7 +1753,7 @@ function drawDetailChart() {
     return;
   }
   if (chartMode === 'alt') { ys = G.smoothAlt(a.points); color = '#4fc3a1'; unit = 'm'; }
-  else { ys = G.speedSeries(a.points).map((v) => (v == null ? null : speedUnitValue(a.type, v))); color = '#ff6b35'; unit = speedUnitLabel(a.type); }
+  else { ys = G.speedSeries(a.points).map((v) => (v == null ? null : speedUnitValue(a.type, v))); color = '#9d89ff'; unit = speedUnitLabel(a.type); }
   drawChart(cv, xs, ys, color, unit, typeById(a.type).dist);
 }
 

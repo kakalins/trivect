@@ -2,6 +2,17 @@
 
 PWA para caminhada, corrida, trilha e esportes náuticos com embarcação. Sem rede social, sem conta, sem servidor: todos os dados ficam no iPhone.
 
+## 0.6.0: novo visual
+
+- Visual inspirado em apps de fitness modernos: fundo grafite, verde-limão como cor principal, lilás e rosa nos destaques, cartões bem arredondados e a fonte Outfit (incluída no app, funciona sem internet).
+- Tela inicial com saudação e data; previsão em terra num cartão limão e no mar num cartão lilás.
+- Barra inferior flutuante com ícones; a aba aberta fica em limão com o nome.
+- Botão "Iniciar" em pílula; Pausar em lilás, Retomar em limão, Encerrar em vermelho.
+- Números principais (distância, ritmo, semana, mês, ano) em blocos coloridos.
+- Lista de atividades em cartões com miniatura do mapa e do trajeto; o ícone da atividade fica ao lado da duração, abaixo da distância.
+- Ícones de linha para todas as atividades, com a mesma identidade da barra inferior.
+- Tema claro mantido para leitura sob sol forte, com as mesmas cores.
+
 ## 0.5.2: maré mais clara e vídeo sem enjoo
 
 - **Gráfico de maré:** mostra hoje e amanhã com o dia escrito, a noite sombreada, linhas tracejadas no nascer e no pôr do sol e uma linha vermelha no momento atual com a altura da maré e se está enchendo ou vazando. A linha anda sozinha enquanto a tela fica aberta.
